@@ -8,15 +8,88 @@ enum DebugMode {
 	ALBEDO = 2,
 	DIRECT_SHADOWS_ONLY = 3,
 	REFLECTIONS_ONLY = 4,
+	# Hybrid mode checks (need hybrid_mode on): what Godot's own buffers say.
+	HYBRID_POSITION = 5,        ## world position rebuilt from the depth buffer, as a 1 m grid
+	HYBRID_NORMAL = 6,          ## Godot's normal buffer, in world space
+	HYBRID_VELOCITY = 7,        ## Godot's motion vectors
+	HYBRID_POSITION_ERROR = 8,  ## |depth-rebuilt position - traced hit|: 1.0 = 10 cm
+	HYBRID_NORMAL_ERROR = 9,    ## angle between Godot's normal and the traced one: 1.0 = 45 degrees
+	HYBRID_LIGHT_RATIO = 10,    ## hybrid mode's lighting factor (white = fully lit, dark = shadowed)
 }
 
 const TEX_ARRAY_SIZE := 512
-const SCRIPT_SCHEMA_VERSION := 4
+const SCRIPT_SCHEMA_VERSION := 7
+
+enum QualityPreset {
+	CUSTOM = 0,  ## leave every setting as it is
+	LOW = 1,     ## hybrid: 1 light sample, interleaved tracing, no GI
+	MEDIUM = 2,  ## hybrid: 1 light sample, interleaved tracing, GI
+	HIGH = 3,    ## hybrid: 2 light samples, every pixel every frame, GI
+}
+
+## True if this device can run the effect (hardware ray tracing pipelines on the
+## Forward+/Vulkan renderer). In hybrid mode, check this before turning a light's
+## `shadow_enabled` off: without ray tracing the effect does nothing, and that light
+## would have no shadows at all.
+static func hardware_supported() -> bool:
+	var device := RenderingServer.get_rendering_device()
+	return device != null and device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
 
 @export_group("Ray Tracing")
+## Sets the hybrid-mode settings below in one go (CUSTOM: leave them as they are).
+@export var quality_preset: QualityPreset = QualityPreset.CUSTOM:
+	set(v):
+		quality_preset = v
+		match v:
+			QualityPreset.LOW:
+				hybrid_light_samples = 1
+				hybrid_interleave = true
+				hybrid_gi_strength = 0.0
+				hybrid_filter_strength = 1.0
+			QualityPreset.MEDIUM:
+				hybrid_light_samples = 1
+				hybrid_interleave = true
+				hybrid_gi_strength = 1.0
+				hybrid_filter_strength = 1.0
+			QualityPreset.HIGH:
+				hybrid_light_samples = 2
+				hybrid_interleave = false
+				hybrid_gi_strength = 1.0
+				hybrid_filter_strength = 1.0
 @export var render_in_editor: bool = true
 @export var debug_mode: DebugMode = DebugMode.FULL_RAYTRACED
 @export_range(0, 12) var max_reflection_bounces: int = 6
+## Hybrid mode: keep Godot's own picture (any material, any shader) and add ray traced
+## shadows on top. The visible surfaces come from Godot's depth and normal buffers;
+## each light whose own `shadow_enabled` is OFF gets ray traced shadows (lights that
+## keep their raster shadows are left to Godot). The image is scaled per pixel by
+## (ambient + lit light) / (ambient + all light), so albedo and textures cancel out.
+@export var hybrid_mode: bool = false:
+	set(v):
+		hybrid_mode = v
+		needs_normal_roughness = v
+		needs_motion_vectors = v
+## Hybrid mode: shadow rays per pixel shared by all traced omni/spot lights, each one
+## picked at random by its brightness there (the cost doesn't grow with the number of
+## lamps). 0 = trace every light (exact, slower). Directional lights are always traced.
+@export_range(0, 4) var hybrid_light_samples: int = 1
+## Hybrid mode: at most this many lights per frame (the brightest near the camera).
+@export_range(1, 256) var hybrid_max_lights: int = 64
+## Hybrid mode: while the camera moves, reuse last frame's lighting where the same
+## surface was (reprojection), instead of starting from one noisy sample.
+@export var hybrid_temporal: bool = true
+## Hybrid mode: while moving, trace each pixel only 1 frame in 4 (a rotating 2x2
+## pattern) and reuse its history in between: about 4x cheaper.
+@export var hybrid_interleave: bool = true
+## Hybrid mode: edge-aware smoothing of the lighting factor while it's still noisy
+## (fades out as a still image converges). 0 = off.
+@export_range(0.0, 1.0) var hybrid_filter_strength: float = 1.0
+## Hybrid mode: one bounce of ray traced indirect light instead of Godot's flat ambient
+## (sky light where it's visible, colour bleeding from nearby surfaces, darker corners).
+## 0 = off, 1 = full. One extra ray per pixel.
+@export_range(0.0, 1.0) var hybrid_gi_strength: float = 0.0
+## Hybrid GI: how far the indirect rays look for surfaces (metres); beyond, the sky.
+@export_range(0.5, 200.0) var hybrid_gi_distance: float = 30.0
 @export_range(0.0, 1.0) var ambient_strength: float = 0.12
 @export_range(0.0, 1.0) var shadow_reflection_dampening: float = 0.35
 @export var sync_world_environment: bool = true
@@ -25,6 +98,24 @@ const SCRIPT_SCHEMA_VERSION := 4
 @export var sky_ground_color: Color = Color(0.20, 0.18, 0.16)
 @export_range(1.0, 2.5) var default_glass_ior: float = 1.5
 @export_range(64, 8192) var max_multimesh_instances: int = 1024
+
+@export_group("RT Bubble (large worlds)")
+## Only ray trace what lies within this distance of the camera (or of the node in
+## the `bubble_center_group`). Meshes, MultiMesh instances and lights farther away
+## are left out of the acceleration structure entirely. 0 = trace the whole scene.
+@export_range(0.0, 2000.0, 1.0, "or_greater", "suffix:m") var rt_radius: float = 0.0
+## If a node in this group exists, the bubble follows it (e.g. the player) instead of the camera.
+@export var bubble_center_group: StringName = &"rt_bubble_center"
+## Walk the scene again only after the centre moves this far (or after bubble_rescan_seconds);
+## in between, the last scan is reused. Moving objects belong in the `rt_dynamic` group.
+@export_range(1.0, 200.0, 1.0, "suffix:m") var bubble_rescan_distance: float = 20.0
+@export_range(0.1, 10.0, 0.1, "suffix:s") var bubble_rescan_seconds: float = 1.0
+## A rescan runs in slices of at most this much main-thread time per frame (so walking
+## through a big world doesn't hitch); the previous scan stays in use until it's done.
+@export_range(0.1, 20.0, 0.1, "suffix:ms") var bubble_scan_budget_ms: float = 1.5
+## Over this last stretch of the radius, ray traced results fade into Godot's own
+## (hybrid: its unshadowed lighting; full mode: its raster image), so there's no seam.
+@export_range(0.0, 200.0, 1.0, "suffix:m") var bubble_fade: float = 20.0
 
 @export_group("Path Tracing, GI & Denoiser")
 @export var temporal_accumulation: bool = true
@@ -39,7 +130,7 @@ const SCRIPT_SCHEMA_VERSION := 4
 @export var denoiser_enabled: bool = true
 @export_range(0.0, 1.0) var denoiser_strength: float = 0.9
 
-@export_group("Fallback Light (se non c'è DirectionalLight3D in scena)")
+@export_group("Fallback Light (used when the scene has no DirectionalLight3D)")
 @export var fallback_light_direction: Vector3 = Vector3(0.4, -0.8, -0.4)
 @export var fallback_light_color: Color = Color.WHITE
 @export var fallback_light_energy: float = 1.2
@@ -63,10 +154,10 @@ struct HitPayload {
 };
 
 struct LightData {
-	vec4 pos_type;     // xyz = position (omni/spot) o direction (dir), w = type (0=dir, 1=omni, 2=spot)
+	vec4 pos_type;     // xyz = position (omni/spot) or direction (dir), w = type (0=dir, 1=omni, 2=spot)
 	vec4 dir_range;    // xyz = forward dir (spot), w = range
 	vec4 color_energy; // rgb = color, w = energy
-	vec4 params;       // x = attenuation, y = spot_cos, z = spot_atten, w = 0
+	vec4 params;       // x = attenuation, y = spot_cos, z = spot_atten, w = 1 if hybrid mode traces its shadow
 };
 
 layout(location = 0) rayPayloadEXT HitPayload payload;
@@ -80,9 +171,64 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 sky_top_bounces;     // xyz = sky top, w = max_bounces
 	vec4 sky_horizon_ambient; // xyz = sky horizon, w = ambient_strength
 	vec4 sky_ground_gi;       // xyz = sky ground, w = gi_intensity
-	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = 0
+	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = frame index (noise seed)
 	vec4 accum_params;        // x = sample_count, y = max_samples, z = soft_shadow_radius, w = packed flags
+	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = raster fallback (bubble on)
+	vec4 hybrid_ambient;      // rgb = flat ambient light, w = sky ambient energy (if > 0: eval_sky(N) * w instead)
+	vec4 light_grid;          // hybrid light grid: x/y = world x/z of its corner, z = cell size, w = cells per side (0 = off)
+	vec4 light_grid2;         // x = number of directional lights (first in the buffer),
+	                          // y = 1 if the hybrid filter pass applies the factor, z = interleave on
+	mat4 prev_view_proj;      // last frame's world -> clip (hybrid reprojection)
+	vec4 prev_cam;            // xyz = last frame's camera position, w = 1 if the history is usable
+	mat4 view_proj;           // this frame's world -> clip (hybrid GI: find bounce hits on screen)
+	vec4 gi_params;           // x = hybrid GI strength (0 = off), y = GI ray length
+	vec4 bubble;              // RT bubble: xyz = centre, w = radius (0 = off)
+	vec4 bubble2;             // x = width of the fade at its edge
 } params;
+
+// Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
+layout(set = 0, binding = 10) uniform sampler2D depth_tex;
+layout(set = 0, binding = 11) uniform sampler2D normal_roughness_tex;
+layout(set = 0, binding = 12) uniform sampler2D velocity_tex;
+// Hybrid light grid: per cell, a count then up to LIGHT_GRID_SLOTS light indices.
+#define LIGHT_GRID_SLOTS 15
+layout(set = 0, binding = 13, std430) readonly buffer LightGrid {
+	int cells[];
+} light_grid;
+
+// World position of the surface Godot drew at `pixel`, from its (reversed-Z) depth.
+// w = 0 where nothing was drawn (sky).
+vec4 hybrid_world_position(ivec2 pixel, ivec2 img_size) {
+	float depth = texelFetch(depth_tex, pixel, 0).r;
+	if (depth <= 0.0) {
+		return vec4(0.0);
+	}
+	vec2 ndc = (vec2(pixel) + 0.5) / vec2(img_size) * 2.0 - 1.0;
+	float ndc_z = depth;  // the view projection Godot hands us already maps to this reversed 0..1 depth
+	float view_z = -params.hybrid_params.y / (ndc_z + params.hybrid_params.x);
+	vec3 view_pos = vec3(
+		(ndc.x + params.proj_params.z) / params.proj_params.x * -view_z,
+		(ndc.y + params.proj_params.w) / params.proj_params.y * -view_z,
+		view_z
+	);
+	return vec4((params.cam_to_world * vec4(view_pos, 1.0)).xyz, 1.0);
+}
+
+// RT bubble: 0 inside, rising to 1 over the last bubble2.x metres of its radius
+// (and beyond), where ray traced results fade into Godot's own.
+float bubble_fade(vec3 p) {
+	if (params.bubble.w <= 0.0) {
+		return 0.0;
+	}
+	float r = params.bubble.w;
+	return smoothstep(r - max(params.bubble2.x, 0.001), r, distance(p, params.bubble.xyz));
+}
+
+// World normal from Godot's normal-roughness buffer (view space, packed 0..1).
+vec3 hybrid_world_normal(ivec2 pixel) {
+	vec3 n_view = normalize(texelFetch(normal_roughness_tex, pixel, 0).xyz * 2.0 - 1.0);
+	return normalize(mat3(params.cam_to_world) * n_view);
+}
 
 layout(set = 0, binding = 6, std430) readonly buffer LightBuffer {
 	LightData items[];
@@ -90,6 +236,10 @@ layout(set = 0, binding = 6, std430) readonly buffer LightBuffer {
 
 layout(set = 0, binding = 8, rgba32f) uniform image2D accum_image;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D gbuffer_image;
+// Hybrid: last frame's factor (rgb) and camera distance (a), for reprojection.
+layout(set = 0, binding = 14, rgba32f) uniform readonly image2D history_image;
+// Hybrid GI: Godot's colour as it was before this pass (bounce light from the screen).
+layout(set = 0, binding = 15, rgba16f) uniform readonly image2D scene_color_image;
 
 uint pcg_hash(uint v) {
 	uint state = v * 747796405u + 2891336453u;
@@ -304,6 +454,187 @@ vec3 eval_direct_lighting(
 	return direct;
 }
 
+// Hybrid mode: one light's diffuse irradiance at P as Godot computes it (its omni
+// falloff and spot cone), plus the direction, shadow ray length and soft-shadow cone.
+vec3 hybrid_light_eval(LightData light, vec3 P, vec3 N, float soft_radius,
+		out vec3 L, out float max_dist, out float cone) {
+	L = vec3(0.0, 1.0, 0.0);
+	max_dist = 10000.0;
+	cone = 0.0;
+	float energy = light.color_energy.w;
+	if (energy <= 0.0) {
+		return vec3(0.0);
+	}
+	int l_type = int(light.pos_type.w + 0.5);
+	// params.w: 0 = raster shadows (Godot's), else 1 + the light's size in metres.
+	float size = light.params.w > 0.5 ? light.params.w - 1.0 : 0.0;
+	if (size <= 0.0) {
+		size = soft_radius;
+	}
+	float atten = 1.0;
+	if (l_type == 0) {
+		L = normalize(-light.pos_type.xyz);
+		cone = soft_radius * 0.08;
+	} else {
+		vec3 to_light = light.pos_type.xyz - P;
+		float dist = length(to_light);
+		float range = max(light.dir_range.w, 0.001);
+		if (dist >= range) {
+			return vec3(0.0);
+		}
+		L = to_light / max(dist, 0.0001);
+		max_dist = max(dist - 0.01, 0.001);
+		cone = size > 0.0 ? atan(size / max(dist, 0.05)) : 0.0;
+		float nd = dist / range;
+		nd = max(1.0 - nd * nd * nd * nd, 0.0);
+		atten = nd * nd * pow(max(dist, 0.0001), -max(light.params.x, 0.0));
+		if (l_type == 2) {
+			float spot_cut = light.params.y;
+			float scos = max(dot(-L, normalize(light.dir_range.xyz)), spot_cut);
+			float rim = max(0.0001, (1.0 - scos) / max(1.0 - spot_cut, 0.0001));
+			atten *= 1.0 - pow(rim, max(light.params.z, 0.0001));
+		}
+	}
+	float NdotL = max(dot(N, L), 0.0);
+	return light.color_energy.rgb * energy * atten * NdotL;
+}
+
+vec3 hybrid_visibility(vec3 origin, vec3 N, vec3 L, float cone, float max_dist, inout uint rng) {
+	vec3 dir = sample_cone(L, cone, rng);
+	if (dot(dir, N) <= 0.001) {
+		dir = L;
+	}
+	return trace_shadow_transmittance(origin, dir, max_dist);
+}
+
+// Hybrid GI: the ambient light Godot assumed, from direction `dir` (sky or flat).
+vec3 hybrid_ambient_from(vec3 dir) {
+	return params.hybrid_ambient.w > 0.0 ? eval_sky(dir) * params.hybrid_ambient.w : params.hybrid_ambient.rgb;
+}
+
+// Hybrid GI: light arriving at P along one cosine-distributed ray. A ray that escapes
+// brings the ambient (sky) light; one that hits a surface on screen brings that
+// surface's colour from Godot's image (one bounce, with its textures and lights);
+// off screen, an estimate from its material and the directional lights.
+vec3 hybrid_indirect(vec3 P, vec3 N, float cam_dist, ivec2 img_size, int n_dir, inout uint rng) {
+	vec3 dir = sample_cosine_hemisphere(N, rng);
+	vec3 origin = P + N * (0.004 + cam_dist * 0.0004);
+	payload.hit = false;
+	traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, origin, 0.001, dir, params.gi_params.y, 0);
+	if (!payload.hit) {
+		return hybrid_ambient_from(dir);
+	}
+	vec3 hp = payload.position;
+	vec4 c = params.view_proj * vec4(hp, 1.0);
+	if (c.w > 0.0) {
+		vec2 ndc = c.xy / c.w;
+		if (all(greaterThan(ndc, vec2(-1.0))) && all(lessThan(ndc, vec2(1.0)))) {
+			ivec2 q = ivec2((ndc * 0.5 + 0.5) * vec2(img_size));
+			vec4 seen = hybrid_world_position(q, img_size);
+			float d_hit = distance(hp, params.cam_to_world[3].xyz);
+			if (seen.w > 0.0 && abs(distance(seen.xyz, params.cam_to_world[3].xyz) - d_hit) < 0.05 + 0.02 * d_hit) {
+				return imageLoad(scene_color_image, q).rgb;  // the surface as Godot lit it
+			}
+		}
+	}
+	vec3 hn = payload.normal;
+	vec3 e = hybrid_ambient_from(hn);
+	for (int li = 0; li < n_dir; li++) {
+		LightData light = lights.items[li];
+		e += light.color_energy.rgb * light.color_energy.w * max(dot(hn, normalize(-light.pos_type.xyz)), 0.0);
+	}
+	return payload.albedo * e;
+}
+
+// Hybrid mode: how much of the light Godot put on this pixel actually reaches it,
+// per colour channel: (ambient + sum of V_i * L_i) / (ambient + sum of L_i), with V_i
+// a light's ray traced visibility. Lights that keep raster shadows count as V = 1.
+// Directional lights are always traced. Omni/spot lights come from the pixel's cell
+// of the light grid (all lights if it's off or the pixel is outside it); of those
+// that are traced, `light_samples` are picked in one pass in proportion to their
+// brightness here (weighted reservoir sampling) and weighted by 1 / probability, so
+// the result stays unbiased and the cost is one shadow ray per sample however many
+// lamps reach the pixel. light_samples = 0 traces every light (exact, slower).
+#define HYBRID_MAX_PICKS 4
+vec3 hybrid_light_ratio(vec3 P, vec3 N, float cam_dist, int light_count, float soft_radius,
+		int light_samples, ivec2 img_size, inout uint rng) {
+	vec3 ambient = hybrid_ambient_from(N);
+	vec3 total = ambient;
+	vec3 lit = ambient;
+	if (params.gi_params.x > 0.0) {
+		// GI: the flat ambient Godot assumed becomes the ray traced indirect light
+		// (sky where it's visible, bounce light from surfaces, dark where blocked).
+		vec3 indirect = hybrid_indirect(P, N, cam_dist, img_size, int(params.light_grid2.x + 0.5), rng);
+		lit = mix(ambient, indirect, params.gi_params.x);
+	}
+	vec3 origin = P + N * (0.004 + cam_dist * 0.0004);
+	vec3 L;
+	float max_dist;
+	float cone;
+	int n_dir = int(params.light_grid2.x + 0.5);
+	for (int li = 0; li < n_dir; li++) {
+		LightData light = lights.items[li];
+		vec3 Li = hybrid_light_eval(light, P, N, soft_radius, L, max_dist, cone);
+		if (max(Li.r, max(Li.g, Li.b)) <= 1e-6) {
+			continue;
+		}
+		total += Li;
+		lit += light.params.w > 0.5 ? Li * hybrid_visibility(origin, N, L, cone, max_dist, rng) : Li;
+	}
+	// Which omni/spot lights to look at: the pixel's grid cell, or all of them.
+	int cell_base = -1;
+	int count = light_count - n_dir;
+	float dim = params.light_grid.w;
+	if (dim > 0.5) {
+		vec2 c = (P.xz - params.light_grid.xy) / params.light_grid.z;
+		if (all(greaterThanEqual(c, vec2(0.0))) && all(lessThan(c, vec2(dim)))) {
+			cell_base = (int(c.y) * int(dim) + int(c.x)) * (LIGHT_GRID_SLOTS + 1);
+			count = light_grid.cells[cell_base];
+		}
+	}
+	int picks = min(light_samples, HYBRID_MAX_PICKS);
+	float w_sum = 0.0;
+	vec3 pick_Li[HYBRID_MAX_PICKS];
+	vec3 pick_L[HYBRID_MAX_PICKS];
+	vec2 pick_cd[HYBRID_MAX_PICKS];   // cone, max distance
+	float pick_w[HYBRID_MAX_PICKS];
+	for (int k = 0; k < HYBRID_MAX_PICKS; k++) {
+		pick_w[k] = 0.0;
+	}
+	for (int j = 0; j < count; j++) {
+		int li = cell_base >= 0 ? light_grid.cells[cell_base + 1 + j] : n_dir + j;
+		LightData light = lights.items[li];
+		vec3 Li = hybrid_light_eval(light, P, N, soft_radius, L, max_dist, cone);
+		if (max(Li.r, max(Li.g, Li.b)) <= 1e-6) {
+			continue;
+		}
+		total += Li;
+		if (light.params.w <= 0.5) {
+			lit += Li;
+		} else if (picks == 0) {
+			lit += Li * hybrid_visibility(origin, N, L, cone, max_dist, rng);
+		} else {
+			float w = max(luma(Li), 1e-8);
+			w_sum += w;
+			for (int k = 0; k < picks; k++) {
+				if (rand01(rng) * w_sum <= w) {
+					pick_Li[k] = Li;
+					pick_L[k] = L;
+					pick_cd[k] = vec2(cone, max_dist);
+					pick_w[k] = w;
+				}
+			}
+		}
+	}
+	for (int k = 0; k < picks; k++) {
+		if (pick_w[k] > 0.0) {
+			vec3 V = hybrid_visibility(origin, N, pick_L[k], pick_cd[k].x, pick_cd[k].y, rng);
+			lit += pick_Li[k] * V * (w_sum / pick_w[k]) / float(picks);
+		}
+	}
+	return lit / max(total, vec3(1e-5));
+}
+
 void main() {
 	ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 	ivec2 img_size = ivec2(gl_LaunchSizeEXT.xy);
@@ -314,6 +645,85 @@ void main() {
 	int sample_count = int(params.accum_params.x + 0.5);
 	int max_samples = int(params.accum_params.y + 0.5);
 	bool use_accum = sample_count > 0;
+
+	int dbg = int(params.env_params.y + 0.5);
+	if (params.hybrid_params.z > 0.5 && (dbg == 0 || dbg == 10)) {
+		// Hybrid: scale Godot's own pixel by the ray traced lighting factor.
+		vec4 wp = hybrid_world_position(pixel, img_size);
+		if (wp.w == 0.0) {
+			imageStore(gbuffer_image, pixel, vec4(0.0, 0.0, 0.0, -1.0));
+			return;  // sky: nothing to shade
+		}
+		vec3 N = hybrid_world_normal(pixel);
+		float cam_dist = distance(wp.xyz, params.cam_to_world[3].xyz);
+		vec3 ratio;
+		// While the camera moves (sample_count == 1), reuse last frame's factor where the
+		// same surface was: reproject, and reject if its distance from the last camera
+		// doesn't match (newly revealed or moving surfaces).
+		bool moving = use_accum && sample_count <= 1;
+		bool hist_ok = false;
+		vec3 hist = vec3(1.0);
+		if (moving && params.prev_cam.w > 0.5) {
+			vec4 c = params.prev_view_proj * vec4(wp.xyz, 1.0);
+			if (c.w > 0.0) {
+				ivec2 pp = ivec2(floor((c.xy / c.w * 0.5 + 0.5) * vec2(img_size)));
+				if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, img_size))) {
+					vec4 h = imageLoad(history_image, pp);
+					float expect = distance(wp.xyz, params.prev_cam.xyz);
+					if (h.a > 0.0 && abs(h.a - expect) < 0.05 + 0.02 * expect) {
+						hist = h.rgb;
+						hist_ok = true;
+					}
+				}
+			}
+		}
+		// Interleave: while moving, a pixel with good history is traced 1 frame in 4, in
+		// 8x8 tiles so whole GPU thread groups skip together (per pixel they'd still wait).
+		ivec2 tile = pixel >> 3;
+		bool skip_trace = hist_ok && params.light_grid2.z > 0.5
+				&& ((tile.x & 1) | ((tile.y & 1) << 1)) != (int(params.env_params.w) & 3);
+		float fade = bubble_fade(wp.xyz);
+		if (fade >= 0.999) {
+			ratio = vec3(1.0);  // beyond the bubble: Godot's own lighting
+			if (use_accum) {
+				imageStore(accum_image, pixel, vec4(ratio, cam_dist));
+			}
+		} else if (use_accum && sample_count > max_samples) {
+			ratio = imageLoad(accum_image, pixel).rgb;  // converged
+		} else if (skip_trace) {
+			ratio = hist;
+			imageStore(accum_image, pixel, vec4(ratio, cam_dist));
+		} else {
+			int h_spf = use_accum ? clamp((int(params.accum_params.w + 0.5) >> 3) & 15, 1, 8) : 1;
+			if (moving && !hist_ok && params.prev_cam.w > 0.5) {
+				h_spf = max(h_spf, 4);  // just revealed: no history, so start from more samples
+			}
+			ratio = vec3(0.0);
+			for (int s = 0; s < h_spf; s++) {
+				uint rng = pcg_hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u
+						+ uint(max(sample_count, 1) * 8 + s) * 26699u + uint(params.env_params.w) * 7919u + 911u);
+				ratio += hybrid_light_ratio(wp.xyz, N, cam_dist, int(params.env_params.x + 0.5),
+						use_accum ? params.accum_params.z : 0.0, (int(params.accum_params.w + 0.5) >> 7) & 15, img_size, rng);
+			}
+			ratio /= float(h_spf);
+			ratio = mix(ratio, vec3(1.0), fade);
+			if (use_accum) {
+				if (sample_count > 1) {
+					ratio = mix(imageLoad(accum_image, pixel).rgb, ratio, 1.0 / float(sample_count));
+				} else if (hist_ok) {
+					ratio = mix(hist, ratio, 0.3);
+				}
+				imageStore(accum_image, pixel, vec4(ratio, cam_dist));
+			}
+		}
+		imageStore(gbuffer_image, pixel, vec4(N, cam_dist));
+		if (params.light_grid2.y > 0.5) {
+			return;  // the filter pass smooths the factor and applies it
+		}
+		vec4 raster = imageLoad(color_image, pixel);
+		imageStore(color_image, pixel, dbg == 10 ? vec4(ratio, 1.0) : vec4(raster.rgb * ratio, raster.a));
+		return;
+	}
 
 	if (use_accum && sample_count > max_samples) {
 		vec4 converged = imageLoad(accum_image, pixel);
@@ -339,8 +749,26 @@ void main() {
 		max_bounces = 0;
 		use_gi = false;
 	}
-	if (debug_mode == 1 || debug_mode == 2) {
+	if (debug_mode == 1 || debug_mode == 2 || debug_mode >= 5) {
 		spf = 1;
+	}
+	// Hybrid views that need no ray at all.
+	if (debug_mode == 5 || debug_mode == 6 || debug_mode == 7) {
+		vec4 wp = hybrid_world_position(pixel, img_size);
+		vec3 col = vec3(0.0);
+		if (wp.w > 0.0) {
+			if (debug_mode == 5) {
+				vec3 g = abs(fract(wp.xyz + 0.5) - 0.5);  // distance to the nearest metre line
+				float line = 1.0 - smoothstep(0.0, 0.03, min(g.x, min(g.y, g.z)));
+				col = mix(fract(wp.xyz * 0.25), vec3(1.0), line);
+			} else if (debug_mode == 6) {
+				col = hybrid_world_normal(pixel) * 0.5 + 0.5;
+			} else {
+				col = vec3(abs(texelFetch(velocity_tex, pixel, 0).xy) * 50.0, 0.0);
+			}
+		}
+		imageStore(color_image, pixel, vec4(col, 1.0));
+		return;
 	}
 	if (debug_mode == 4) {
 		use_gi = false;
@@ -348,16 +776,21 @@ void main() {
 
 	vec3 frame_sum = vec3(0.0);
 	vec4 primary_gbuf = vec4(0.0, 0.0, 0.0, -1.0);
+	// RT bubble: a camera ray that misses where Godot drew something has met an
+	// object outside the bubble; keep Godot's own pixel there.
+	bool raster_fallback = params.hybrid_params.w > 0.5 && texelFetch(depth_tex, pixel, 0).r > 0.0;
+	bool keep_raster = false;
 
 	for (int s = 0; s < spf; s++) {
 		uint rng = pcg_hash(
 			uint(pixel.x) * 1973u
 			+ uint(pixel.y) * 9277u
 			+ uint(max(sample_count, 1) * 8 + s) * 26699u
-			+ 911u
+			+ uint(params.env_params.w) * 7919u  // changes every frame: without it the noise pattern
+			+ 911u                                 // froze while accumulation kept restarting (camera moving)
 		);
 
-		vec2 jitter = use_accum ? vec2(rand01(rng) - 0.5, rand01(rng) - 0.5) : vec2(0.0);
+		vec2 jitter = use_accum && debug_mode < 5 ? vec2(rand01(rng) - 0.5, rand01(rng) - 0.5) : vec2(0.0);
 		vec2 in_uv = (vec2(pixel) + vec2(0.5) + jitter) / vec2(img_size);
 		vec2 ndc = in_uv * 2.0 - 1.0;
 
@@ -392,7 +825,11 @@ void main() {
 			);
 
 			if (!payload.hit) {
-				if (debug_mode == 1 || debug_mode == 2) {
+				if (i == 0 && raster_fallback) {
+					keep_raster = true;
+					break;
+				}
+				if (debug_mode == 1 || debug_mode == 2 || debug_mode >= 5) {
 					sample_col = vec3(0.0);
 				} else if (debug_mode == 4 && i == 0) {
 					sample_col = vec3(0.0);
@@ -418,6 +855,17 @@ void main() {
 
 			if (debug_mode == 1) {
 				sample_col = payload.normal * 0.5 + 0.5;
+				break;
+			}
+			if (debug_mode == 8) {
+				vec4 wp = hybrid_world_position(pixel, img_size);
+				sample_col = wp.w > 0.0 ? vec3(distance(wp.xyz, payload.position) * 10.0) : vec3(1.0, 0.0, 1.0);
+				break;
+			}
+			if (debug_mode == 9) {
+				vec3 tn = dot(payload.normal, ray_dir) > 0.0 ? -payload.normal : payload.normal;  // toward the camera, like Godot's
+				float a = degrees(acos(clamp(dot(hybrid_world_normal(pixel), tn), -1.0, 1.0)));
+				sample_col = vec3(a / 45.0);
 				break;
 			}
 			if (debug_mode == 2) {
@@ -446,7 +894,7 @@ void main() {
 				r0 = r0 * r0;
 				float fresnel = r0 + (1.0 - r0) * pow(1.0 - cos_theta, 5.0);
 
-				// Specular diretto delle luci + leggera tinta superficiale sul vetro
+				// Direct specular from the lights + a light surface tint on the glass
 				if (front_face) {
 					vec3 g_F;
 					float g_lit;
@@ -586,6 +1034,10 @@ void main() {
 		frame_sum += sample_col;
 	}
 
+	if (keep_raster) {
+		imageStore(gbuffer_image, pixel, vec4(0.0, 0.0, 0.0, -1.0));  // the denoiser leaves it alone
+		return;
+	}
 	vec3 result = frame_sum / float(spf);
 
 	if (use_accum) {
@@ -600,6 +1052,14 @@ void main() {
 	}
 
 	imageStore(gbuffer_image, pixel, primary_gbuf);
+	if (raster_fallback) {
+		// Near the bubble's edge, fade into Godot's own pixel (no visible seam).
+		vec4 seen = hybrid_world_position(pixel, img_size);
+		float t = seen.w > 0.0 ? bubble_fade(seen.xyz) : 0.0;
+		if (t > 0.0) {
+			result = mix(result, imageLoad(color_image, pixel).rgb, t);
+		}
+	}
 	imageStore(color_image, pixel, vec4(result, 1.0));
 }
 """
@@ -650,7 +1110,7 @@ struct HitPayload {
 struct InstanceData {
 	vec4 albedo;          // rgb, alpha
 	vec4 material_params; // x = roughness, y = metallic, z = emission_energy, w = tex_index (-1 = nessuna)
-	vec4 emission;        // rgb, w = ior (0 = opaco, >1 = vetro, <0 = alpha cutout)
+	vec4 emission;        // rgb, w = ior (0 = opaque, >1 = glass, <0 = alpha cutout)
 	uvec4 geometry_info;  // x = first_index, y = first_vertex
 	vec4 uv_transform;    // xy = uv1_scale, zw = uv1_offset
 };
@@ -724,6 +1184,91 @@ void main() {
 	payload.roughness = inst.material_params.x;
 	payload.metallic = inst.material_params.y;
 	payload.ior = inst.emission.w;
+}
+"""
+
+## Hybrid GI: copies Godot's colour (which can't be texture_copy'd) to a texture of ours.
+const COPY_COMPUTE_SOURCE := """
+#version 460
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D src_image;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_image;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (all(lessThan(p, imageSize(src_image)))) {
+		imageStore(dst_image, p, imageLoad(src_image, p));
+	}
+}
+"""
+
+## Hybrid mode's filter: an edge-aware (depth, normal, value) separable blur of the
+## lighting factor. Pass 0 (x axis): accum -> temp. Pass 1 (y axis): temp -> it
+## multiplies Godot's colour by the result.
+const HYBRID_FILTER_SOURCE := """
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D accum_image;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D gbuffer_image;
+layout(set = 0, binding = 2, rgba16f) uniform image2D temp_image;
+layout(set = 0, binding = 3, rgba16f) uniform image2D color_image;
+
+layout(push_constant, std430) uniform FilterPush {
+	ivec2 axis;
+	float blend;
+	int pass_index;
+	int show_ratio;
+	int pad0;
+	int pad1;
+	int pad2;
+} push;
+
+const float KERNEL[7] = float[7](0.0702, 0.1311, 0.1907, 0.2160, 0.1907, 0.1311, 0.0702);
+
+vec3 load_src(ivec2 q) {
+	return push.pass_index == 0 ? imageLoad(accum_image, q).rgb : imageLoad(temp_image, q).rgb;
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 img_size = imageSize(color_image);
+	if (pixel.x >= img_size.x || pixel.y >= img_size.y) {
+		return;
+	}
+	vec4 gb = imageLoad(gbuffer_image, pixel);
+	if (gb.w < 0.0) {
+		return;  // sky or raster-only pixel: leave it alone
+	}
+	vec3 center = load_src(pixel);
+	vec3 sum = center * KERNEL[3];
+	float sum_w = KERNEL[3];
+	float inv_depth = 1.0 / max(gb.w * 0.03, 0.02);
+	for (int d = -3; d <= 3; d++) {
+		if (d == 0) {
+			continue;
+		}
+		ivec2 q = clamp(pixel + push.axis * d * 2, ivec2(0), img_size - ivec2(1));
+		vec4 qgb = imageLoad(gbuffer_image, q);
+		if (qgb.w < 0.0) {
+			continue;
+		}
+		float wn = max(dot(gb.xyz, qgb.xyz), 0.0);
+		wn *= wn; wn *= wn; wn *= wn; wn *= wn;
+		float wz = exp(-abs(gb.w - qgb.w) * inv_depth);
+		vec3 v = load_src(q);
+		float wv = exp(-length(v - center) * 1.5);
+		float w = KERNEL[d + 3] * wn * wz * wv;
+		sum += v * w;
+		sum_w += w;
+	}
+	vec3 ratio = mix(center, sum / sum_w, push.blend);
+	if (push.pass_index == 0) {
+		imageStore(temp_image, pixel, vec4(ratio, 1.0));
+	} else {
+		vec4 raster = imageLoad(color_image, pixel);
+		imageStore(color_image, pixel, push.show_ratio == 1 ? vec4(ratio, 1.0) : vec4(raster.rgb * ratio, raster.a));
+	}
 }
 """
 
@@ -813,6 +1358,10 @@ var sbt: RID
 var sbt_range: int = 0
 
 var denoise_shader: RID
+var hybrid_filter_shader: RID
+var hybrid_filter_pipeline: RID
+var copy_shader: RID
+var copy_pipeline: RID
 var denoise_pipeline: RID
 
 var params_ubo: RID
@@ -821,6 +1370,14 @@ var mega_vertices_ssbo: RID
 var mega_indices_ssbo: RID
 var lights_ssbo: RID
 var tex_sampler: RID
+## Hybrid mode: nearest sampler for Godot's buffers, and a 1x1 stand-in when they're absent.
+var point_sampler: RID
+var hybrid_dummy_tex: RID
+const LIGHT_GRID_DIM := 32
+const LIGHT_GRID_SLOTS := 15
+var light_grid_ssbo: RID
+var _light_grid_params := Vector4.ZERO
+var _prev_grid_bytes := PackedByteArray()
 var albedo_tex_array: RID
 var tlas: RID
 var _tlas_capacity: int = 0
@@ -833,6 +1390,27 @@ var _texture_layers: Array[PackedByteArray] = []
 var _tex_id_to_layer: Dictionary = {}
 
 var _view_states: Dictionary = {}
+## Counts rendered frames; fed to the shader as a noise seed (wraps, stays exact as a float).
+var _frame_index: int = 0
+## Last frame's costs, for profiling: main-thread scene sync (ms), render-thread
+## CPU work before the trace (ms), and how many instances went into the TLAS.
+var stats := {"sync_ms": 0.0, "render_cpu_ms": 0.0, "tlas_instances": 0, "gpu_ms": 0.0}
+# The RT bubble's last full scan (main thread).
+var _scan_valid := false
+var _scan_centre := Vector3.ZERO
+var _scan_msec := 0
+var _scan_static: Array[Dictionary] = []
+var _scan_dynamic: Array[Node] = []
+var _scan_lights: Array[Node3D] = []
+var _scan_env: Dictionary = {}
+var _scan_job: Dictionary = {}
+var _pack_job: Dictionary = {}
+var _latest_bubble := Vector4.ZERO
+var _hybrid_warned := false
+# What the TLAS was last built from (render thread): skip the rebuild when it's unchanged.
+var _tlas_source: Array = []
+var _tlas_generation := 0
+var _tlas_built_generation := -1
 var _prev_inst_bytes := PackedByteArray()
 var _prev_light_bytes := PackedByteArray()
 
@@ -863,11 +1441,11 @@ func _notification(what: int) -> void:
 		var uniform_sets_to_free: Array[RID] = []
 		var textures_to_free: Array[RID] = []
 		for entry in _view_states.values():
-			for s_key in ["set", "denoise_set_0", "denoise_set_1"]:
+			for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set", "copy_set"]:
 				var u: RID = entry.get(s_key, RID())
 				if u.is_valid():
 					uniform_sets_to_free.append(u)
-			for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid"]:
+			for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid", "scene_rid"]:
 				var t: RID = entry.get(t_key, RID())
 				if t.is_valid():
 					textures_to_free.append(t)
@@ -884,7 +1462,7 @@ func _notification(what: int) -> void:
 					other_rids_to_free.append(r)
 		_blas_cache.clear()
 
-		for rid in [instances_ssbo, mega_vertices_ssbo, mega_indices_ssbo, lights_ssbo, albedo_tex_array, tex_sampler, params_ubo, sbt, denoise_pipeline, denoise_shader, raytracing_pipeline, shader]:
+		for rid in [instances_ssbo, mega_vertices_ssbo, mega_indices_ssbo, lights_ssbo, light_grid_ssbo, albedo_tex_array, hybrid_dummy_tex, tex_sampler, point_sampler, params_ubo, sbt, denoise_pipeline, denoise_shader, hybrid_filter_pipeline, hybrid_filter_shader, copy_pipeline, copy_shader, raytracing_pipeline, shader]:
 			if rid.is_valid():
 				other_rids_to_free.append(rid)
 
@@ -939,6 +1517,17 @@ func _free_all_rt_resources_on_render_thread() -> void:
 	if tex_sampler.is_valid():
 		rd.free_rid(tex_sampler)
 		tex_sampler = RID()
+	if point_sampler.is_valid():
+		rd.free_rid(point_sampler)
+		point_sampler = RID()
+	if hybrid_dummy_tex.is_valid():
+		if rd.texture_is_valid(hybrid_dummy_tex):
+			rd.free_rid(hybrid_dummy_tex)
+		hybrid_dummy_tex = RID()
+	if light_grid_ssbo.is_valid():
+		rd.free_rid(light_grid_ssbo)
+		light_grid_ssbo = RID()
+	_prev_grid_bytes = PackedByteArray()
 	if params_ubo.is_valid():
 		rd.free_rid(params_ubo)
 		params_ubo = RID()
@@ -951,6 +1540,18 @@ func _free_all_rt_resources_on_render_thread() -> void:
 	if denoise_shader.is_valid():
 		rd.free_rid(denoise_shader)
 		denoise_shader = RID()
+	if hybrid_filter_pipeline.is_valid():
+		rd.free_rid(hybrid_filter_pipeline)
+		hybrid_filter_pipeline = RID()
+	if hybrid_filter_shader.is_valid():
+		rd.free_rid(hybrid_filter_shader)
+		hybrid_filter_shader = RID()
+	if copy_pipeline.is_valid():
+		rd.free_rid(copy_pipeline)
+		copy_pipeline = RID()
+	if copy_shader.is_valid():
+		rd.free_rid(copy_shader)
+		copy_shader = RID()
 	if raytracing_pipeline.is_valid():
 		rd.free_rid(raytracing_pipeline)
 		raytracing_pipeline = RID()
@@ -987,7 +1588,7 @@ func _initialize_rt() -> void:
 	_prev_light_bytes = PackedByteArray()
 
 	if not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
-		push_warning("RayTracingCompositorEffect: SUPPORTS_RAYTRACING_PIPELINE non supportato su questo dispositivo.")
+		push_warning("RayTracingCompositorEffect: this device does not support ray tracing pipelines (SUPPORTS_RAYTRACING_PIPELINE).")
 		rt_supported = false
 		return
 
@@ -1004,7 +1605,7 @@ func _initialize_rt() -> void:
 	var err_miss := spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_MISS)
 	var err_chit := spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_CLOSEST_HIT)
 	if not err_rgen.is_empty() or not err_miss.is_empty() or not err_chit.is_empty():
-		push_error("Errore compilazione RT shader:\nRAYGEN: %s\nMISS: %s\nCHIT: %s" % [err_rgen, err_miss, err_chit])
+		push_error("RayTracingCompositorEffect: ray tracing shader failed to compile:\nRAYGEN: %s\nMISS: %s\nCHIT: %s" % [err_rgen, err_miss, err_chit])
 		rt_supported = false
 		return
 
@@ -1028,9 +1629,15 @@ func _initialize_rt() -> void:
 
 	sbt = rd.hit_sbt_create(raytracing_pipeline, 1024)
 	sbt_range = rd.hit_sbt_range_alloc(sbt, 1)
-	assert(sbt_range != 0)
+	if sbt_range == 0:
+		push_error("RayTracingCompositorEffect: could not allocate the shader binding table range.")
+		rt_supported = false
+		return
 	var sbt_err := rd.hit_sbt_range_update(sbt, sbt_range, 0, PackedInt32Array([0]))
-	assert(sbt_err == OK)
+	if sbt_err != OK:
+		push_error("RayTracingCompositorEffect: could not fill the shader binding table (error %d)." % sbt_err)
+		rt_supported = false
+		return
 
 	var d_src := RDShaderSource.new()
 	d_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
@@ -1038,14 +1645,38 @@ func _initialize_rt() -> void:
 	var d_spirv := rd.shader_compile_spirv_from_source(d_src)
 	var d_err := d_spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
 	if not d_err.is_empty():
-		push_error("Errore compilazione Denoise Compute shader:\n%s" % d_err)
+		push_error("RayTracingCompositorEffect: denoise compute shader failed to compile:\n%s" % d_err)
 		rt_supported = false
 		return
 	denoise_shader = rd.shader_create_from_spirv(d_spirv)
 	denoise_pipeline = rd.compute_pipeline_create(denoise_shader)
 
+	var f_src := RDShaderSource.new()
+	f_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+	f_src.source_compute = HYBRID_FILTER_SOURCE
+	var f_spirv := rd.shader_compile_spirv_from_source(f_src)
+	var f_err := f_spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+	if not f_err.is_empty():
+		push_error("RayTracingCompositorEffect: hybrid filter shader failed to compile:\n%s" % f_err)
+		rt_supported = false
+		return
+	hybrid_filter_shader = rd.shader_create_from_spirv(f_spirv)
+	hybrid_filter_pipeline = rd.compute_pipeline_create(hybrid_filter_shader)
+
+	var c_src := RDShaderSource.new()
+	c_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+	c_src.source_compute = COPY_COMPUTE_SOURCE
+	var c_spirv := rd.shader_compile_spirv_from_source(c_src)
+	var c_err := c_spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+	if not c_err.is_empty():
+		push_error("RayTracingCompositorEffect: copy shader failed to compile:\n%s" % c_err)
+		rt_supported = false
+		return
+	copy_shader = rd.shader_create_from_spirv(c_spirv)
+	copy_pipeline = rd.compute_pipeline_create(copy_shader)
+
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(160)
+	empty_ubo.resize(416)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -1056,6 +1687,22 @@ func _initialize_rt() -> void:
 	samp_state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
 	samp_state.repeat_w = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
 	tex_sampler = rd.sampler_create(samp_state)
+
+	var point_state := RDSamplerState.new()
+	point_state.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+	point_state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+	point_sampler = rd.sampler_create(point_state)
+	var dummy_fmt := RDTextureFormat.new()
+	dummy_fmt.width = 1
+	dummy_fmt.height = 1
+	dummy_fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+	dummy_fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+	var dummy_px := PackedByteArray()
+	dummy_px.resize(8)
+	hybrid_dummy_tex = rd.texture_create(dummy_fmt, RDTextureView.new(), [dummy_px])
+	var grid_bytes := PackedByteArray()
+	grid_bytes.resize(LIGHT_GRID_DIM * LIGHT_GRID_DIM * (LIGHT_GRID_SLOTS + 1) * 4)
+	light_grid_ssbo = rd.storage_buffer_create(grid_bytes.size(), grid_bytes)
 
 	var dummy_32 := PackedByteArray()
 	dummy_32.resize(32)
@@ -1077,6 +1724,7 @@ func _ensure_tlas_capacity(needed: int) -> void:
 		return
 
 	_tlas_capacity = maxi(needed * 2, 64)
+	_tlas_generation += 1
 	_invalidate_uniform_sets()
 
 	if tlas.is_valid():
@@ -1124,7 +1772,7 @@ func _reset_all_accumulations() -> void:
 
 
 # ==============================================================================
-# MAIN THREAD: scansione automatica di qualsiasi scena (Editor + Runtime)
+# MAIN THREAD: automatic scan of any scene (editor + runtime)
 # ==============================================================================
 func _get_active_scene_root() -> Node:
 	if Engine.is_editor_hint():
@@ -1293,6 +1941,7 @@ func _sync_scene_from_main_thread() -> void:
 	var root := _get_active_scene_root()
 	if root == null:
 		return
+	var t_sync := Time.get_ticks_usec()
 
 	var new_surfaces: Array[Dictionary] = []
 	var new_textures: Array[Dictionary] = []
@@ -1301,12 +1950,87 @@ func _sync_scene_from_main_thread() -> void:
 	var seen_keys: Dictionary = {}
 	var env_sky: Dictionary = {}
 
-	var stack: Array[Node] = [root]
-	while not stack.is_empty():
-		var node: Node = stack.pop_back()
-		if node is Node3D and not node.visible:
-			continue
+	var bubble := _bubble_sphere(root)  # xyz = centre, w = radius (w <= 0: no bubble)
+	var centre := Vector3(bubble.x, bubble.y, bubble.z)
 
+	# With a bubble, the last full scan (gathered wider by bubble_rescan_distance) is
+	# reused; once the centre has moved that far (or bubble_rescan_seconds passed) a
+	# new scan runs in slices of at most bubble_scan_budget_ms per frame and replaces
+	# it when done. Lights and `rt_dynamic` nodes are re-read every frame. Without a
+	# bubble, on the first frame, or after a jump of 2x the rescan distance, the scan
+	# runs in one go.
+	var moved := centre.distance_to(_scan_centre)
+	if bubble.w <= 0.0 or not _scan_valid or moved > bubble_rescan_distance * 2.0:
+		_scan_job = _scan_begin(root, bubble)
+		_scan_step(_scan_job, -1)
+		_scan_commit(_scan_job)
+		_scan_job = {}
+	else:
+		var due := (moved > bubble_rescan_distance
+				or Time.get_ticks_msec() - _scan_msec >= int(bubble_rescan_seconds * 1000.0))
+		if _scan_job.is_empty() and due:
+			_scan_job = _scan_begin(root, bubble)
+		if not _scan_job.is_empty() and _scan_step(_scan_job, int(bubble_scan_budget_ms * 1000.0)):
+			_scan_commit(_scan_job)
+			_scan_job = {}
+
+	for ln in _scan_lights:
+		if is_instance_valid(ln) and ln.is_visible_in_tree():
+			var ld := _light_entry(ln, bubble)
+			if not ld.is_empty():
+				frame_lights.append(ld)
+	if _scan_dynamic.is_empty():
+		frame_instances = _scan_static  # the same array: the render thread skips the TLAS rebuild
+	else:
+		frame_instances = _scan_static.duplicate()
+		for dn in _scan_dynamic:
+			if is_instance_valid(dn) and dn.is_visible_in_tree():
+				_gather_geometry(dn, bubble, new_surfaces, new_textures, frame_instances, seen_keys)
+	_mutex.lock()
+	if not new_surfaces.is_empty():
+		_pending_new_surfaces.append_array(new_surfaces)
+	if not new_textures.is_empty():
+		_pending_new_textures.append_array(new_textures)
+	_latest_instances = frame_instances
+	_latest_lights = frame_lights
+	_latest_env_sky = _scan_env
+	_latest_bubble = bubble
+	_mutex.unlock()
+	stats["sync_ms"] = float(Time.get_ticks_usec() - t_sync) / 1000.0
+
+
+## A scan of the scene tree that can run in slices (see _scan_step).
+func _scan_begin(root: Node, bubble: Vector4) -> Dictionary:
+	var scan_bubble := bubble
+	if bubble.w > 0.0:
+		scan_bubble.w += bubble_rescan_distance  # a little wider, so nothing pops in before the next scan
+	var stack: Array[Node] = [root]
+	var static_instances: Array[Dictionary] = []
+	var dynamic_nodes: Array[Node] = []
+	var light_nodes: Array[Node3D] = []
+	var new_surfaces: Array[Dictionary] = []
+	var new_textures: Array[Dictionary] = []
+	return {
+		"stack": stack, "bubble": bubble, "scan_bubble": scan_bubble,
+		"centre": Vector3(bubble.x, bubble.y, bubble.z),
+		"static": static_instances, "dynamic": dynamic_nodes, "lights": light_nodes,
+		"env": {}, "seen": {}, "new_surfaces": new_surfaces, "new_textures": new_textures,
+	}
+
+
+## Walks the scan's nodes until done (true) or `budget_usec` is spent (< 0: no limit).
+func _scan_step(job: Dictionary, budget_usec: int) -> bool:
+	var t0 := Time.get_ticks_usec()
+	var stack: Array[Node] = job["stack"]
+	var env_sky: Dictionary = job["env"]
+	var n := 0
+	while not stack.is_empty():
+		n += 1
+		if budget_usec >= 0 and (n & 15) == 0 and Time.get_ticks_usec() - t0 > budget_usec:
+			return false
+		var node: Node = stack.pop_back()
+		if not is_instance_valid(node) or (node is Node3D and not node.visible):
+			continue
 		for child in node.get_children():
 			stack.append(child)
 
@@ -1314,86 +2038,46 @@ func _sync_scene_from_main_thread() -> void:
 			var we := node as WorldEnvironment
 			if we.environment != null:
 				var env := we.environment
+				env_sky["ambient"] = _godot_ambient(env)
 				if env.background_mode == Environment.BG_COLOR:
-					env_sky = { "top": env.background_color, "horizon": env.background_color, "ground": env.background_color }
+					env_sky.merge({ "top": env.background_color, "horizon": env.background_color, "ground": env.background_color }, true)
 				elif env.background_mode == Environment.BG_SKY and env.sky != null:
 					var sky_mat := env.sky.sky_material
 					if sky_mat is ProceduralSkyMaterial:
 						var psm := sky_mat as ProceduralSkyMaterial
-						env_sky = {
+						env_sky.merge({
 							"top": psm.sky_top_color,
 							"horizon": psm.sky_horizon_color,
 							"ground": psm.ground_bottom_color.lerp(psm.ground_horizon_color, 0.5),
-						}
+						}, true)
 					elif sky_mat is PhysicalSkyMaterial:
 						var phsm := sky_mat as PhysicalSkyMaterial
-						env_sky = {
+						env_sky.merge({
 							"top": phsm.rayleigh_color,
 							"horizon": phsm.rayleigh_color.lerp(Color(0.85, 0.90, 0.96), 0.65),
 							"ground": phsm.ground_color,
-						}
-		elif node is DirectionalLight3D:
-			var dl := node as DirectionalLight3D
-			frame_lights.append({
-				"type": 0,
-				"pos_or_dir": (-dl.global_transform.basis.z).normalized(),
-				"spot_dir": Vector3.ZERO,
-				"range": 10000.0,
-				"color": dl.light_color,
-				"energy": dl.light_energy,
-				"attenuation": 1.0,
-				"spot_cos": 0.0,
-				"spot_atten": 1.0,
-			})
-		elif node is OmniLight3D:
-			var ol := node as OmniLight3D
-			frame_lights.append({
-				"type": 1,
-				"pos_or_dir": ol.global_transform.origin,
-				"spot_dir": Vector3.ZERO,
-				"range": ol.omni_range,
-				"color": ol.light_color,
-				"energy": ol.light_energy,
-				"attenuation": ol.omni_attenuation,
-				"spot_cos": 0.0,
-				"spot_atten": 1.0,
-			})
-		elif node is SpotLight3D:
-			var sl := node as SpotLight3D
-			frame_lights.append({
-				"type": 2,
-				"pos_or_dir": sl.global_transform.origin,
-				"spot_dir": (-sl.global_transform.basis.z).normalized(),
-				"range": sl.spot_range,
-				"color": sl.light_color,
-				"energy": sl.light_energy,
-				"attenuation": sl.spot_attenuation,
-				"spot_cos": cos(deg_to_rad(sl.spot_angle)),
-				"spot_atten": sl.spot_angle_attenuation,
-			})
-		elif node is MeshInstance3D:
-			var mi := node as MeshInstance3D
-			_collect_mesh_surfaces(mi.mesh, mi.global_transform, mi, null, Color.WHITE, new_surfaces, new_textures, frame_instances, seen_keys)
-		elif node is MultiMeshInstance3D:
-			var mmi := node as MultiMeshInstance3D
-			var mm := mmi.multimesh
-			if mm != null and mm.mesh != null and mm.transform_format == MultiMesh.TRANSFORM_3D:
-				var inst_count := mm.visible_instance_count if mm.visible_instance_count >= 0 else mm.instance_count
-				inst_count = mini(inst_count, max_multimesh_instances)
-				var base_xform := mmi.global_transform
-				var mat_ovr := mmi.material_override
-				for idx in range(inst_count):
-					var xform := base_xform * mm.get_instance_transform(idx)
-					var tint := mm.get_instance_color(idx) if mm.use_colors else Color.WHITE
-					_collect_mesh_surfaces(mm.mesh, xform, null, mat_ovr, tint, new_surfaces, new_textures, frame_instances, seen_keys)
-		elif node is CSGShape3D:
-			var csg := node as CSGShape3D
-			if csg.is_root_shape():
-				var csg_meshes := csg.get_meshes()
-				if csg_meshes.size() >= 2 and csg_meshes[1] is Mesh:
-					var csg_xform := csg.global_transform * (csg_meshes[0] as Transform3D)
-					_collect_mesh_surfaces(csg_meshes[1] as Mesh, csg_xform, null, csg.material_override, Color.WHITE, new_surfaces, new_textures, frame_instances, seen_keys)
+						}, true)
+		elif node is Light3D:
+			job["lights"].append(node)
+		elif node is MeshInstance3D or node is MultiMeshInstance3D or node is CSGShape3D:
+			if node.is_in_group(&"rt_dynamic"):
+				job["dynamic"].append(node)
+			else:
+				_gather_geometry(node, job["scan_bubble"], job["new_surfaces"], job["new_textures"], job["static"], job["seen"])
+	return true
 
+
+## Makes a finished scan the current one.
+func _scan_commit(job: Dictionary) -> void:
+	var bubble: Vector4 = job["bubble"]
+	_scan_valid = bubble.w > 0.0
+	_scan_centre = job["centre"]
+	_scan_msec = Time.get_ticks_msec()
+	_scan_static = job["static"]
+	_scan_dynamic = job["dynamic"]
+	_scan_lights = job["lights"]
+	_scan_env = job["env"]
+	var seen_keys: Dictionary = job["seen"]
 	var removed_keys: Array[String] = []
 	for k in _known_surface_keys.keys():
 		if not seen_keys.has(k):
@@ -1403,19 +2087,16 @@ func _sync_scene_from_main_thread() -> void:
 				removed_keys.append(str(k))
 			else:
 				_known_surface_keys[k] = missing_count
-
 	_mutex.lock()
-	if not new_surfaces.is_empty():
-		_pending_new_surfaces.append_array(new_surfaces)
-	if not new_textures.is_empty():
-		_pending_new_textures.append_array(new_textures)
+	var ns: Array[Dictionary] = job["new_surfaces"]
+	var nt: Array[Dictionary] = job["new_textures"]
+	if not ns.is_empty():
+		_pending_new_surfaces.append_array(ns)
+	if not nt.is_empty():
+		_pending_new_textures.append_array(nt)
 	if not removed_keys.is_empty():
 		_pending_removed_keys.append_array(removed_keys)
-	_latest_instances = frame_instances
-	_latest_lights = frame_lights
-	_latest_env_sky = env_sky
 	_mutex.unlock()
-
 
 func _extract_surface_arrays(mesh: Mesh, surface_idx: int) -> Dictionary:
 	var arrays := mesh.surface_get_arrays(surface_idx)
@@ -1517,7 +2198,13 @@ func _build_blas_for_surface(surf: Dictionary) -> void:
 
 	var new_blas := rd.blas_create([geom], RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT)
 	var err := rd.blas_build(new_blas)
-	assert(err == OK)
+	if err != OK:
+		# Skip this surface (it won't be ray traced) instead of using a broken BLAS.
+		push_error("RayTracingCompositorEffect: BLAS build failed (error %d); skipping a surface." % err)
+		for r: RID in [new_blas, vb, ib]:
+			if r.is_valid():
+				rd.free_rid(r)
+		return
 
 	var vtx_attr_floats := PackedFloat32Array()
 	vtx_attr_floats.resize(verts.size() * 8)
@@ -1609,7 +2296,8 @@ func _create_storage_tex(size: Vector2i, format: RenderingDevice.DataFormat) -> 
 	fmt.width = size.x
 	fmt.height = size.y
 	fmt.format = format
-	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+	fmt.usage_bits = (RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT)
 	return rd.texture_create(fmt, RDTextureView.new())
 
 
@@ -1624,6 +2312,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	if not rt_supported or not raytracing_pipeline.is_valid() or not denoise_pipeline.is_valid():
 		return
+	_read_gpu_timestamps()
 
 	if _mutex == null:
 		_mutex = Mutex.new()
@@ -1641,6 +2330,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 	var frame_instances := _latest_instances
 	var frame_lights := _latest_lights
 	var frame_env_sky: Dictionary = _latest_env_sky
+	var frame_bubble: Vector4 = _latest_bubble
 	_mutex.unlock()
 
 	var mega_dirty := false
@@ -1672,6 +2362,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	if frame_instances.is_empty():
 		return
+	var t_render := Time.get_ticks_usec()
 
 	var render_scene_buffers: RenderSceneBuffersRD = p_render_data.get_render_scene_buffers()
 	var render_scene_data: RenderSceneDataRD = p_render_data.get_render_scene_data()
@@ -1682,89 +2373,27 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 	if size.x <= 0 or size.y <= 0:
 		return
 
-	var rd_instances: Array[RDAccelerationStructureInstance] = []
-	var valid_entries: Array[Dictionary] = []
-	for item in frame_instances:
-		if _blas_cache.has(item.get("key", "")):
-			valid_entries.append(item)
-
-	if valid_entries.is_empty():
-		return
-
-	_ensure_tlas_capacity(valid_entries.size())
-
-	var inst_bytes := PackedByteArray()
-	inst_bytes.resize(valid_entries.size() * 80)
-	var tlas_signature := PackedByteArray()
-	tlas_signature.resize(valid_entries.size() * 48)
-
-	for idx in range(valid_entries.size()):
-		var item := valid_entries[idx]
-		var blas_info: Dictionary = _blas_cache[item["key"]]
-		var xform: Transform3D = item["transform"]
-
-		var rdi := RDAccelerationStructureInstance.new()
-		rdi.blas = blas_info["blas"]
-		rdi.hit_sbt_range = sbt_range
-		rdi.id = idx
-		rdi.mask = 0xFF
-		rdi.transform = xform
-		rd_instances.append(rdi)
-
-		var off := idx * 80
-		var albedo: Color = item.get("albedo", Color.WHITE)
-		var emission: Color = item.get("emission", Color.BLACK)
-		var uv_s: Vector2 = item.get("uv_scale", Vector2.ONE)
-		var uv_o: Vector2 = item.get("uv_offset", Vector2.ZERO)
-
-		inst_bytes.encode_float(off + 0, albedo.r)
-		inst_bytes.encode_float(off + 4, albedo.g)
-		inst_bytes.encode_float(off + 8, albedo.b)
-		inst_bytes.encode_float(off + 12, albedo.a)
-
-		inst_bytes.encode_float(off + 16, float(item.get("roughness", 0.5)))
-		inst_bytes.encode_float(off + 20, float(item.get("metallic", 0.0)))
-		inst_bytes.encode_float(off + 24, float(item.get("emission_energy", 0.0)))
-		inst_bytes.encode_float(off + 28, float(_tex_id_to_layer.get(item.get("tex_id", -1), -1)))
-
-		inst_bytes.encode_float(off + 32, emission.r)
-		inst_bytes.encode_float(off + 36, emission.g)
-		inst_bytes.encode_float(off + 40, emission.b)
-		inst_bytes.encode_float(off + 44, float(item.get("ior", 0.0)))
-
-		inst_bytes.encode_u32(off + 48, blas_info["first_index"])
-		inst_bytes.encode_u32(off + 52, blas_info["first_vertex"])
-		inst_bytes.encode_u32(off + 56, 0)
-		inst_bytes.encode_u32(off + 60, 0)
-
-		inst_bytes.encode_float(off + 64, uv_s.x)
-		inst_bytes.encode_float(off + 68, uv_s.y)
-		inst_bytes.encode_float(off + 72, uv_o.x)
-		inst_bytes.encode_float(off + 76, uv_o.y)
-
-		var s_off := idx * 48
-		tlas_signature.encode_float(s_off + 0, xform.basis.x.x)
-		tlas_signature.encode_float(s_off + 4, xform.basis.x.y)
-		tlas_signature.encode_float(s_off + 8, xform.basis.x.z)
-		tlas_signature.encode_float(s_off + 12, xform.basis.y.x)
-		tlas_signature.encode_float(s_off + 16, xform.basis.y.y)
-		tlas_signature.encode_float(s_off + 20, xform.basis.y.z)
-		tlas_signature.encode_float(s_off + 24, xform.basis.z.x)
-		tlas_signature.encode_float(s_off + 28, xform.basis.z.y)
-		tlas_signature.encode_float(s_off + 32, xform.basis.z.z)
-		tlas_signature.encode_float(s_off + 36, xform.origin.x)
-		tlas_signature.encode_float(s_off + 40, xform.origin.y)
-		tlas_signature.encode_float(s_off + 44, xform.origin.z)
-
-	var combined_inst := PackedByteArray()
-	combined_inst.append_array(inst_bytes)
-	combined_inst.append_array(tlas_signature)
-
-	var scene_changed := mega_dirty or not new_textures.is_empty() or (combined_inst != _prev_inst_bytes)
-	_prev_inst_bytes = combined_inst
-
-	rd.buffer_update(instances_ssbo, 0, inst_bytes.size(), inst_bytes)
-	rd.tlas_build(tlas, rd_instances)
+	# The bubble hands over the very same array while its scan is reused (and nothing
+	# dynamic moved): the TLAS is still valid, so skip packing and rebuilding it.
+	var scene_changed := false
+	var reuse_tlas: bool = (is_same(frame_instances, _tlas_source) and not mega_dirty
+			and new_textures.is_empty() and _tlas_built_generation == _tlas_generation and tlas.is_valid())
+	if not reuse_tlas:
+		# Only the instance list changed (a bubble rescan, no moving objects): pack the
+		# new list over several frames and keep tracing the old TLAS meanwhile.
+		var can_slice: bool = (rt_radius > 0.0 and _scan_dynamic.is_empty() and not mega_dirty
+				and new_textures.is_empty() and tlas.is_valid() and _tlas_built_generation == _tlas_generation)
+		if not can_slice or _pack_job.is_empty() or not is_same(_pack_job["source"], frame_instances):
+			_pack_job = _pack_begin(frame_instances, sbt_range)
+		var done := _pack_step(_pack_job, int(bubble_scan_budget_ms * 1000.0) if can_slice else -1)
+		if done:
+			if _pack_job["entries"].is_empty():
+				_pack_job = {}
+				return
+			if _pack_commit(_pack_job) or mega_dirty or not new_textures.is_empty():
+				scene_changed = true
+			_pack_job = {}
+	stats["render_cpu_ms"] = float(Time.get_ticks_usec() - t_render) / 1000.0
 
 	var active_lights := frame_lights
 	if active_lights.is_empty():
@@ -1781,6 +2410,18 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			"spot_atten": 1.0,
 		}]
 
+	if hybrid_mode and active_lights.size() > hybrid_max_lights:
+		active_lights = _strongest_lights(active_lights, cam_pos_for_lights(p_render_data), hybrid_max_lights)
+	var n_directional := 0
+	if hybrid_mode:
+		# Directional lights first: the shader always visits them, the rest by grid cell.
+		var dirs: Array[Dictionary] = []
+		var others: Array[Dictionary] = []
+		for l: Dictionary in active_lights:
+			(dirs if int(l["type"]) == 0 else others).append(l)
+		n_directional = dirs.size()
+		active_lights = dirs + others
+		_update_light_grid(active_lights, n_directional, cam_pos_for_lights(p_render_data))
 	_ensure_light_capacity(active_lights.size())
 	var light_floats := PackedFloat32Array()
 	light_floats.resize(active_lights.size() * 16)
@@ -1808,7 +2449,8 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		light_floats[base + 12] = float(l["attenuation"])
 		light_floats[base + 13] = float(l["spot_cos"])
 		light_floats[base + 14] = float(l["spot_atten"])
-		light_floats[base + 15] = 0.0
+		# 0 = Godot keeps this light's raster shadow; else ray traced, 1 + its size.
+		light_floats[base + 15] = (1.0 + float(l.get("size", 0.0))) if l.get("rt_shadow", false) else 0.0
 
 	var light_bytes := light_floats.to_byte_array()
 	if light_bytes != _prev_light_bytes:
@@ -1820,7 +2462,11 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	rd.buffer_update(lights_ssbo, 0, light_bytes.size(), light_bytes)
 
-	var use_env_sky := sync_world_environment and not frame_env_sky.is_empty()
+	var use_env_sky := sync_world_environment and frame_env_sky.has("top")
+	# Hybrid mode's ambient term: flat colour, or the sky gradient times an energy.
+	var amb: Vector4 = frame_env_sky.get("ambient", Vector4(0.0, 0.0, 0.0, 1.0))
+	var hybrid_amb := Color(amb.x, amb.y, amb.z)
+	var hybrid_amb_sky: float = amb.w
 	var active_top: Color = frame_env_sky.get("top", sky_color) if use_env_sky else sky_color
 	var active_horizon: Color = frame_env_sky.get("horizon", sky_horizon_color) if use_env_sky else sky_horizon_color
 	var active_ground: Color = frame_env_sky.get("ground", sky_ground_color) if use_env_sky else sky_ground_color
@@ -1830,6 +2476,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		| (2 if frosted_glass else 0)
 		| (4 if global_illumination else 0)
 		| (clampi(samples_per_frame, 1, 8) << 3)
+		| (clampi(hybrid_light_samples, 0, 15) << 7)
 	)
 	var params_sig: Array = [
 		debug_mode,
@@ -1861,16 +2508,31 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			continue
 
 		var proj: Projection = render_scene_data.get_view_projection(view)
-		var state := _get_or_create_view_state(color_image, size)
+		var hybrid_rids := _hybrid_buffers(render_scene_buffers, view)
+		if hybrid_mode and (hybrid_rids[0] == hybrid_dummy_tex or hybrid_rids[1] == hybrid_dummy_tex):
+			# Without Godot's depth and normal buffers hybrid mode can't work; leave the
+			# frame alone rather than replacing it with the full ray traced image.
+			if not _hybrid_warned:
+				_hybrid_warned = true
+				push_warning("RayTracingCompositorEffect: hybrid mode needs the Forward+ renderer's depth and normal buffers; skipping.")
+			continue
+		var hybrid_on: bool = hybrid_mode
+		var raster_fallback: bool = rt_radius > 0.0 and hybrid_rids[0] != hybrid_dummy_tex
+		var state := _get_or_create_view_state(color_image, size, hybrid_rids)
 		var uniform_set: RID = state.get("set", RID())
 		if not uniform_set.is_valid():
 			continue
 
 		var sample_count_param := 0.0
 		var curr_sample := 0
+		# Last frame's camera, for hybrid reprojection.
+		var prev_cam: Transform3D = state.get("prev_cam", Transform3D())
+		var prev_proj: Projection = state.get("prev_proj", Projection())
+		var prev_vp: Projection = prev_proj * Projection(prev_cam.affine_inverse())
+		var prev_cam_pos: Vector3 = prev_cam.origin
+		var history_ok: bool = (hybrid_on and hybrid_temporal and state.has("prev_cam")
+				and state.get("prev_params", []) == params_sig and bool(state.get("history_filled", false)))
 		if temporal_accumulation:
-			var prev_cam: Transform3D = state.get("prev_cam", Transform3D())
-			var prev_proj: Projection = state.get("prev_proj", Projection())
 			var cam_moved: bool = not cam_tr.is_equal_approx(prev_cam) or proj != prev_proj
 			var params_changed: bool = (state.get("prev_params", []) != params_sig)
 			if cam_moved or params_changed or scene_changed:
@@ -1887,6 +2549,13 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		else:
 			state["sample_count"] = 0
 
+		# Hybrid filter: full while moving, fading out as a still image converges.
+		var filter_blend := 0.0
+		if hybrid_on and hybrid_filter_strength > 0.0 and (debug_mode == DebugMode.FULL_RAYTRACED or debug_mode == DebugMode.HYBRID_LIGHT_RATIO):
+			var fade_t := clampf(float(curr_sample - 1) / 47.0, 0.0, 1.0) if temporal_accumulation else 0.0
+			filter_blend = hybrid_filter_strength * (1.0 - fade_t)
+			if curr_sample > max_accumulated_samples:
+				filter_blend = 0.0
 		var ubo_data := PackedFloat32Array([
 			cam_tr.basis.x.x, cam_tr.basis.x.y, cam_tr.basis.x.z, 0.0,
 			cam_tr.basis.y.x, cam_tr.basis.y.y, cam_tr.basis.y.z, 0.0,
@@ -1896,16 +2565,43 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			active_top.r, active_top.g, active_top.b, float(max_reflection_bounces),
 			active_horizon.r, active_horizon.g, active_horizon.b, ambient_strength,
 			active_ground.r, active_ground.g, active_ground.b, gi_intensity,
-			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, 0.0,
-			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags)
-		]).to_byte_array()
-		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
+			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, float(_frame_index),
+			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags),
+			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 1.0 if raster_fallback else 0.0,
+			hybrid_amb.r, hybrid_amb.g, hybrid_amb.b, hybrid_amb_sky,
+			_light_grid_params.x, _light_grid_params.y, _light_grid_params.z, _light_grid_params.w,
+			float(n_directional), 1.0 if filter_blend > 0.005 else 0.0, 1.0 if hybrid_interleave else 0.0, 0.0,
+		])
+		for col in [prev_vp.x, prev_vp.y, prev_vp.z, prev_vp.w]:
+			ubo_data.append_array([col.x, col.y, col.z, col.w])
+		ubo_data.append_array([prev_cam_pos.x, prev_cam_pos.y, prev_cam_pos.z, 1.0 if history_ok else 0.0])
+		var cur_vp: Projection = proj * Projection(cam_tr.affine_inverse())
+		for col in [cur_vp.x, cur_vp.y, cur_vp.z, cur_vp.w]:
+			ubo_data.append_array([col.x, col.y, col.z, col.w])
+		ubo_data.append_array([hybrid_gi_strength if hybrid_on else 0.0, hybrid_gi_distance, 0.0, 0.0])
+		ubo_data.append_array([frame_bubble.x, frame_bubble.y, frame_bubble.z, frame_bubble.w if raster_fallback else 0.0])
+		ubo_data.append_array([minf(bubble_fade, frame_bubble.w), 0.0, 0.0, 0.0])
+		var ubo_bytes := ubo_data.to_byte_array()
+		rd.buffer_update(params_ubo, 0, ubo_bytes.size(), ubo_bytes)
+		_frame_index = (_frame_index + 1) % 65536
 
+		if view == 0:
+			rd.capture_timestamp("rt_effect_begin")
+		if hybrid_on and hybrid_gi_strength > 0.0:
+			_copy_color(state, color_image, wg_x, wg_y)
 		var ray_list := rd.raytracing_list_begin()
 		rd.raytracing_list_bind_raytracing_pipeline(ray_list, raytracing_pipeline)
 		rd.raytracing_list_bind_uniform_set(ray_list, uniform_set, 0)
 		rd.raytracing_list_trace_rays(ray_list, 0, sbt, size.x, size.y, 1)
 		rd.raytracing_list_end()
+
+		if hybrid_on:
+			if hybrid_temporal and temporal_accumulation:
+				rd.texture_copy(state["accum_rid"], state["history_rid"], Vector3.ZERO, Vector3.ZERO,
+						Vector3(size.x, size.y, 1), 0, 0, 0, 0)
+				state["history_filled"] = true
+			if filter_blend > 0.005:
+				_run_hybrid_filter(state, color_image, filter_blend, wg_x, wg_y)
 
 		var should_denoise := (
 			denoiser_enabled
@@ -1914,6 +2610,8 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			and curr_sample <= max_accumulated_samples
 			and debug_mode != DebugMode.NORMALS
 			and debug_mode != DebugMode.ALBEDO
+			and debug_mode < DebugMode.HYBRID_POSITION
+			and not hybrid_on  # it filters the colour; hybrid's factor is filtered in its own pass
 		)
 		if should_denoise:
 			var fade_samples := mini(max_accumulated_samples, 48)
@@ -1946,6 +2644,9 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 					rd.compute_list_dispatch(c_list, wg_x, wg_y, 1)
 					rd.compute_list_end()
 
+	if view_count > 0:
+		rd.capture_timestamp("rt_effect_end")
+
 	_mutex.lock()
 	_editor_needs_more_samples = any_needs_more
 	if any_needs_more and Engine.is_editor_hint() and editor_auto_converge and not _sync_queued:
@@ -1955,19 +2656,467 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 
 func _free_state_resources(entry: Dictionary) -> void:
-	for s_key in ["set", "denoise_set_0", "denoise_set_1"]:
+	for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set", "copy_set"]:
 		var u: RID = entry.get(s_key, RID())
 		if u.is_valid() and rd.uniform_set_is_valid(u):
 			rd.free_rid(u)
 		entry[s_key] = RID()
-	for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid"]:
+	for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid", "scene_rid"]:
 		var t: RID = entry.get(t_key, RID())
 		if t.is_valid() and rd.texture_is_valid(t):
 			rd.free_rid(t)
 		entry[t_key] = RID()
 
 
-func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
+## GPU time of last frame's trace + denoise passes, from the timestamps captured
+## around them (Godot exposes the previous frame's timestamps).
+func _read_gpu_timestamps() -> void:
+	var begin := -1
+	var end := -1
+	for i in rd.get_captured_timestamps_count():
+		var n := rd.get_captured_timestamp_name(i)
+		if n == "rt_effect_begin":
+			begin = i
+		elif n == "rt_effect_end":
+			end = i
+	if begin >= 0 and end > begin:
+		stats["gpu_ms"] = float(rd.get_captured_timestamp_gpu_time(end) - rd.get_captured_timestamp_gpu_time(begin)) / 1000000.0
+
+
+## Hybrid mode's light grid: LIGHT_GRID_DIM^2 cells on the XZ plane around the
+## camera (covering the RT bubble, or 2x the largest light range), each listing the
+## omni/spot lights whose range reaches it. If more than LIGHT_GRID_SLOTS lights reach
+## a cell, the brightest ones there are kept (a warning is printed once).
+var _grid_overflow_warned := false
+func _update_light_grid(sorted_lights: Array, n_dir: int, cam: Vector3) -> void:
+	if sorted_lights.size() - n_dir <= 0:
+		_light_grid_params = Vector4.ZERO
+		return
+	var half := rt_radius
+	if half <= 0.0:
+		for i in range(n_dir, sorted_lights.size()):
+			half = maxf(half, float(sorted_lights[i]["range"]) * 4.0)
+		half = clampf(half, 32.0, 512.0)
+	var cell := half * 2.0 / float(LIGHT_GRID_DIM)
+	var ox := floorf((cam.x - half) / cell) * cell  # snapped so cells don't swim
+	var oz := floorf((cam.z - half) / cell) * cell
+	var per_cell: Array = []
+	per_cell.resize(LIGHT_GRID_DIM * LIGHT_GRID_DIM)
+	for i in range(n_dir, sorted_lights.size()):
+		var l: Dictionary = sorted_lights[i]
+		var p: Vector3 = l["pos_or_dir"]
+		var r: float = l["range"]
+		var x0 := clampi(int(floorf((p.x - r - ox) / cell)), 0, LIGHT_GRID_DIM - 1)
+		var x1 := clampi(int(floorf((p.x + r - ox) / cell)), 0, LIGHT_GRID_DIM - 1)
+		var z0 := clampi(int(floorf((p.z - r - oz) / cell)), 0, LIGHT_GRID_DIM - 1)
+		var z1 := clampi(int(floorf((p.z + r - oz) / cell)), 0, LIGHT_GRID_DIM - 1)
+		if p.x + r < ox or p.z + r < oz or p.x - r > ox + half * 2.0 or p.z - r > oz + half * 2.0:
+			continue
+		var bright := float(l["energy"]) * r * r
+		for cz in range(z0, z1 + 1):
+			for cx in range(x0, x1 + 1):
+				var k := cz * LIGHT_GRID_DIM + cx
+				if per_cell[k] == null:
+					per_cell[k] = []
+				per_cell[k].append([bright, i])
+	var ints := PackedInt32Array()
+	ints.resize(LIGHT_GRID_DIM * LIGHT_GRID_DIM * (LIGHT_GRID_SLOTS + 1))
+	for k in per_cell.size():
+		var list = per_cell[k]
+		if list == null:
+			continue
+		if list.size() > LIGHT_GRID_SLOTS:
+			list.sort_custom(func(a, b): return a[0] > b[0])
+			if not _grid_overflow_warned:
+				_grid_overflow_warned = true
+				push_warning("RayTracing: more than %d lights reach one light-grid cell; the dimmest are skipped there." % LIGHT_GRID_SLOTS)
+		var n := mini(list.size(), LIGHT_GRID_SLOTS)
+		var base := k * (LIGHT_GRID_SLOTS + 1)
+		ints[base] = n
+		for j in n:
+			ints[base + 1 + j] = list[j][1]
+	var bytes := ints.to_byte_array()
+	if bytes != _prev_grid_bytes:
+		rd.buffer_update(light_grid_ssbo, 0, bytes.size(), bytes)
+		_prev_grid_bytes = bytes
+	_light_grid_params = Vector4(ox, oz, cell, float(LIGHT_GRID_DIM))
+
+
+## TLAS packing that can run in slices: the GPU instance data (material, offsets) and
+## the RD instance list for every frame instance whose BLAS exists.
+func _pack_begin(source: Array, hit_range: int) -> Dictionary:
+	var entries: Array[Dictionary] = []
+	for item in source:
+		if _blas_cache.has(item.get("key", "")):
+			entries.append(item)
+	var inst_bytes := PackedByteArray()
+	inst_bytes.resize(entries.size() * 80)
+	var sig := PackedFloat32Array()
+	sig.resize(entries.size() * 12)
+	var rd_instances: Array[RDAccelerationStructureInstance] = []
+	return {"source": source, "entries": entries, "idx": 0, "bytes": inst_bytes, "sig": sig,
+			"rd": rd_instances, "hit_range": hit_range}
+
+
+func _pack_step(job: Dictionary, budget_usec: int) -> bool:
+	var t0 := Time.get_ticks_usec()
+	var entries: Array[Dictionary] = job["entries"]
+	var inst_bytes: PackedByteArray = job["bytes"]
+	var rd_instances: Array[RDAccelerationStructureInstance] = job["rd"]
+	var sig: PackedFloat32Array = job["sig"]
+	var idx: int = job["idx"]
+	while idx < entries.size():
+		if budget_usec >= 0 and (idx & 63) == 0 and Time.get_ticks_usec() - t0 > budget_usec:
+			job["idx"] = idx
+			job["bytes"] = inst_bytes
+			job["sig"] = sig
+			return false
+		var item := entries[idx]
+		var blas_info: Dictionary = _blas_cache[item["key"]]
+		var rdi := RDAccelerationStructureInstance.new()
+		rdi.blas = blas_info["blas"]
+		rdi.hit_sbt_range = job["hit_range"]
+		rdi.id = idx
+		rdi.mask = 0xFF
+		var xform: Transform3D = item["transform"]
+		rdi.transform = xform
+		rd_instances.append(rdi)
+		var so := idx * 12
+		sig[so] = xform.basis.x.x; sig[so + 1] = xform.basis.x.y; sig[so + 2] = xform.basis.x.z
+		sig[so + 3] = xform.basis.y.x; sig[so + 4] = xform.basis.y.y; sig[so + 5] = xform.basis.y.z
+		sig[so + 6] = xform.basis.z.x; sig[so + 7] = xform.basis.z.y; sig[so + 8] = xform.basis.z.z
+		sig[so + 9] = xform.origin.x; sig[so + 10] = xform.origin.y; sig[so + 11] = xform.origin.z
+
+		var off := idx * 80
+		var albedo: Color = item.get("albedo", Color.WHITE)
+		var emission: Color = item.get("emission", Color.BLACK)
+		var uv_s: Vector2 = item.get("uv_scale", Vector2.ONE)
+		var uv_o: Vector2 = item.get("uv_offset", Vector2.ZERO)
+		inst_bytes.encode_float(off + 0, albedo.r)
+		inst_bytes.encode_float(off + 4, albedo.g)
+		inst_bytes.encode_float(off + 8, albedo.b)
+		inst_bytes.encode_float(off + 12, albedo.a)
+		inst_bytes.encode_float(off + 16, float(item.get("roughness", 0.5)))
+		inst_bytes.encode_float(off + 20, float(item.get("metallic", 0.0)))
+		inst_bytes.encode_float(off + 24, float(item.get("emission_energy", 0.0)))
+		inst_bytes.encode_float(off + 28, float(_tex_id_to_layer.get(item.get("tex_id", -1), -1)))
+		inst_bytes.encode_float(off + 32, emission.r)
+		inst_bytes.encode_float(off + 36, emission.g)
+		inst_bytes.encode_float(off + 40, emission.b)
+		inst_bytes.encode_float(off + 44, float(item.get("ior", 0.0)))
+		inst_bytes.encode_u32(off + 48, blas_info["first_index"])
+		inst_bytes.encode_u32(off + 52, blas_info["first_vertex"])
+		inst_bytes.encode_u32(off + 56, 0)
+		inst_bytes.encode_u32(off + 60, 0)
+		inst_bytes.encode_float(off + 64, uv_s.x)
+		inst_bytes.encode_float(off + 68, uv_s.y)
+		inst_bytes.encode_float(off + 72, uv_o.x)
+		inst_bytes.encode_float(off + 76, uv_o.y)
+		idx += 1
+	job["idx"] = idx
+	job["bytes"] = inst_bytes
+	job["sig"] = sig
+	return true
+
+
+## Uploads a finished pack and rebuilds the TLAS; false if it's identical to the last
+## one (then nothing is rebuilt and accumulation goes on).
+func _pack_commit(job: Dictionary) -> bool:
+	var entries: Array[Dictionary] = job["entries"]
+	var inst_bytes: PackedByteArray = job["bytes"]
+	var combined := inst_bytes.duplicate()
+	combined.append_array((job["sig"] as PackedFloat32Array).to_byte_array())
+	_tlas_source = job["source"]
+	if combined == _prev_inst_bytes and tlas.is_valid() and _tlas_built_generation == _tlas_generation:
+		return false
+	_prev_inst_bytes = combined
+	_ensure_tlas_capacity(entries.size())
+	rd.buffer_update(instances_ssbo, 0, inst_bytes.size(), inst_bytes)
+	rd.tlas_build(tlas, job["rd"])
+	stats["tlas_instances"] = entries.size()
+	_tlas_built_generation = _tlas_generation
+	return true
+
+
+## Hybrid GI: Godot's colour -> state's scene texture, before the trace changes it.
+func _copy_color(state: Dictionary, color_image: RID, wg_x: int, wg_y: int) -> void:
+	var c_set: RID = state.get("copy_set", RID())
+	if not c_set.is_valid() or not rd.uniform_set_is_valid(c_set) or state.get("copy_color", RID()) != color_image:
+		var a := RDUniform.new()
+		a.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		a.binding = 0
+		a.add_id(color_image)
+		var b := RDUniform.new()
+		b.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		b.binding = 1
+		b.add_id(state["scene_rid"])
+		if c_set.is_valid() and rd.uniform_set_is_valid(c_set):
+			rd.free_rid(c_set)
+		c_set = rd.uniform_set_create([a, b], copy_shader, 0)
+		state["copy_set"] = c_set
+		state["copy_color"] = color_image
+	var c_list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(c_list, copy_pipeline)
+	rd.compute_list_bind_uniform_set(c_list, c_set, 0)
+	rd.compute_list_dispatch(c_list, wg_x, wg_y, 1)
+	rd.compute_list_end()
+
+
+## Hybrid mode's two filter passes (x then y); the second multiplies the colour.
+func _run_hybrid_filter(state: Dictionary, color_image: RID, blend: float, wg_x: int, wg_y: int) -> void:
+	var f_set: RID = state.get("filter_set", RID())
+	if not f_set.is_valid() or not rd.uniform_set_is_valid(f_set) or state.get("filter_color", RID()) != color_image:
+		var us: Array[RDUniform] = []
+		var rids := [state["accum_rid"], state["gbuffer_rid"], state["denoise_temp_rid"], color_image]
+		for b in 4:
+			var u := RDUniform.new()
+			u.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+			u.binding = b
+			u.add_id(rids[b])
+			us.append(u)
+		if f_set.is_valid() and rd.uniform_set_is_valid(f_set):
+			rd.free_rid(f_set)
+		f_set = rd.uniform_set_create(us, hybrid_filter_shader, 0)
+		state["filter_set"] = f_set
+		state["filter_color"] = color_image
+	var pc := PackedByteArray()
+	pc.resize(32)
+	pc.encode_float(8, blend)
+	pc.encode_s32(16, 1 if debug_mode == DebugMode.HYBRID_LIGHT_RATIO else 0)
+	for pass_i in 2:
+		pc.encode_s32(0, 1 if pass_i == 0 else 0)
+		pc.encode_s32(4, 0 if pass_i == 0 else 1)
+		pc.encode_s32(12, pass_i)
+		var c_list := rd.compute_list_begin()
+		rd.compute_list_bind_compute_pipeline(c_list, hybrid_filter_pipeline)
+		rd.compute_list_bind_uniform_set(c_list, f_set, 0)
+		rd.compute_list_set_push_constant(c_list, pc, pc.size())
+		rd.compute_list_dispatch(c_list, wg_x, wg_y, 1)
+		rd.compute_list_end()
+
+
+## The camera position for this frame (light culling).
+static func cam_pos_for_lights(rd_data: RenderData) -> Vector3:
+	var sd := rd_data.get_render_scene_data()
+	return sd.get_cam_transform().origin if sd else Vector3.ZERO
+
+
+## Keep the `count` lights that matter most near `at`: directional lights first, then
+## omni/spot lights by energy over squared distance (within their range).
+static func _strongest_lights(all: Array[Dictionary], at: Vector3, count: int) -> Array[Dictionary]:
+	var scored: Array = []
+	for l: Dictionary in all:
+		var score := INF
+		if int(l["type"]) != 0:
+			var d := maxf((l["pos_or_dir"] as Vector3).distance_to(at) - float(l["range"]) * 0.5, 1.0)
+			score = float(l["energy"]) * float(l["range"]) / (d * d)
+		scored.append([score, l])
+	scored.sort_custom(func(a, b): return a[0] > b[0])
+	var out: Array[Dictionary] = []
+	for i in mini(count, scored.size()):
+		out.append(scored[i][1])
+	return out
+
+
+## Godot's ambient light for hybrid mode, roughly as its renderer computes it:
+## xyz = a flat colour (already times energy), w = an energy for the sky gradient
+## (used instead when > 0).
+static func _godot_ambient(env: Environment) -> Vector4:
+	var e := env.ambient_light_energy
+	match env.ambient_light_source:
+		Environment.AMBIENT_SOURCE_DISABLED:
+			return Vector4.ZERO
+		Environment.AMBIENT_SOURCE_COLOR:
+			var c := env.ambient_light_color.srgb_to_linear() * e
+			return Vector4(c.r, c.g, c.b, 0.0)
+		Environment.AMBIENT_SOURCE_SKY:
+			return Vector4(0.0, 0.0, 0.0, e)
+	# Background: the clear colour, or the sky.
+	if env.background_mode == Environment.BG_COLOR:
+		var b := env.background_color.srgb_to_linear() * e
+		return Vector4(b.r, b.g, b.b, 0.0)
+	return Vector4(0.0, 0.0, 0.0, e)
+
+
+## One light's entry for the GPU, or {} if it can't reach into the bubble.
+func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
+	if node is DirectionalLight3D:
+		var dl := node as DirectionalLight3D
+		return {
+			"type": 0,
+			"rt_shadow": not dl.shadow_enabled,
+			"pos_or_dir": (-dl.global_transform.basis.z).normalized(),
+			"spot_dir": Vector3.ZERO,
+			"range": 10000.0,
+			"color": dl.light_color,
+			"energy": dl.light_energy,
+			"attenuation": 1.0,
+			"spot_cos": 0.0,
+			"spot_atten": 1.0,
+		}
+	if node is OmniLight3D:
+		var ol := node as OmniLight3D
+		if bubble.w > 0.0 and _outside_bubble(ol.global_position, ol.omni_range, bubble):
+			return {}
+		return {
+			"type": 1,
+			"rt_shadow": not ol.shadow_enabled,
+			"size": ol.light_size,
+			"pos_or_dir": ol.global_transform.origin,
+			"spot_dir": Vector3.ZERO,
+			"range": ol.omni_range,
+			"color": ol.light_color,
+			"energy": ol.light_energy,
+			"attenuation": ol.omni_attenuation,
+			"spot_cos": 0.0,
+			"spot_atten": 1.0,
+		}
+	if node is SpotLight3D:
+		var sl := node as SpotLight3D
+		if bubble.w > 0.0 and _outside_bubble(sl.global_position, sl.spot_range, bubble):
+			return {}
+		return {
+			"type": 2,
+			"rt_shadow": not sl.shadow_enabled,
+			"size": sl.light_size,
+			"pos_or_dir": sl.global_transform.origin,
+			"spot_dir": (-sl.global_transform.basis.z).normalized(),
+			"range": sl.spot_range,
+			"color": sl.light_color,
+			"energy": sl.light_energy,
+			"attenuation": sl.spot_attenuation,
+			"spot_cos": cos(deg_to_rad(sl.spot_angle)),
+			"spot_atten": sl.spot_angle_attenuation,
+		}
+	return {}
+
+
+## A mesh, MultiMesh or CSG node's surfaces that lie in the bubble (all of them if w <= 0).
+func _gather_geometry(node: Node, bubble: Vector4, new_surfaces: Array[Dictionary],
+		new_textures: Array[Dictionary], out: Array[Dictionary], seen_keys: Dictionary) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if bubble.w > 0.0 and not _aabb_in_bubble(mi.global_transform * mi.get_aabb(), bubble):
+			return
+		_collect_mesh_surfaces(mi.mesh, mi.global_transform, mi, null, Color.WHITE, new_surfaces, new_textures, out, seen_keys)
+	elif node is MultiMeshInstance3D:
+		var mmi := node as MultiMeshInstance3D
+		var mm := mmi.multimesh
+		if mm == null or mm.mesh == null or mm.transform_format != MultiMesh.TRANSFORM_3D:
+			return
+		var inst_count := mm.visible_instance_count if mm.visible_instance_count >= 0 else mm.instance_count
+		var base_xform := mmi.global_transform
+		var mat_ovr := mmi.material_override
+		var picked: PackedInt32Array
+		if bubble.w > 0.0:
+			# Whole chunk out of reach: skip it. Otherwise keep the instances
+			# inside (the cap then applies to those, not to the first N).
+			if not _aabb_in_bubble(base_xform * mm.get_aabb(), bubble):
+				return
+			picked = _multimesh_in_bubble(mm, inst_count, base_xform, bubble)
+		else:
+			picked = PackedInt32Array(range(mini(inst_count, max_multimesh_instances)))
+		for idx in picked:
+			var xform := base_xform * mm.get_instance_transform(idx)
+			var tint := mm.get_instance_color(idx) if mm.use_colors else Color.WHITE
+			_collect_mesh_surfaces(mm.mesh, xform, null, mat_ovr, tint, new_surfaces, new_textures, out, seen_keys)
+	elif node is CSGShape3D:
+		var csg := node as CSGShape3D
+		if not csg.is_root_shape():
+			return
+		if bubble.w > 0.0 and not _aabb_in_bubble(csg.global_transform * csg.get_aabb(), bubble):
+			return
+		var csg_meshes := csg.get_meshes()
+		if csg_meshes.size() >= 2 and csg_meshes[1] is Mesh:
+			var csg_xform := csg.global_transform * (csg_meshes[0] as Transform3D)
+			_collect_mesh_surfaces(csg_meshes[1] as Mesh, csg_xform, null, csg.material_override, Color.WHITE, new_surfaces, new_textures, out, seen_keys)
+
+
+## The RT bubble for this sync: xyz = centre, w = radius (0 = off). Centre: the
+## first node in `bubble_center_group`, else the active camera.
+func _bubble_sphere(root: Node) -> Vector4:
+	if rt_radius <= 0.0:
+		return Vector4.ZERO
+	var at := Vector3.ZERO
+	var found := false
+	var tree := root.get_tree()
+	if tree != null and bubble_center_group != &"":
+		var marker := tree.get_first_node_in_group(bubble_center_group)
+		if marker is Node3D:
+			at = (marker as Node3D).global_position
+			found = true
+	if not found:
+		var cam: Camera3D = null
+		if Engine.is_editor_hint() and Engine.has_singleton("EditorInterface"):
+			var vp: Variant = Engine.get_singleton("EditorInterface").call("get_editor_viewport_3d", 0)
+			if vp is SubViewport:
+				cam = (vp as SubViewport).get_camera_3d()
+		elif root.get_viewport() != null:
+			cam = root.get_viewport().get_camera_3d()
+		if cam == null:
+			return Vector4.ZERO  # nowhere to centre it: trace everything
+		at = cam.global_position
+	return Vector4(at.x, at.y, at.z, rt_radius)
+
+
+static func _aabb_in_bubble(box: AABB, bubble: Vector4) -> bool:
+	var c := Vector3(bubble.x, bubble.y, bubble.z)
+	var nearest := c.clamp(box.position, box.end)
+	return nearest.distance_squared_to(c) <= bubble.w * bubble.w
+
+
+static func _outside_bubble(at: Vector3, reach: float, bubble: Vector4) -> bool:
+	return at.distance_to(Vector3(bubble.x, bubble.y, bubble.z)) > bubble.w + reach
+
+
+## Indices of the MultiMesh instances whose origin (padded by the mesh's size) lies in
+## the bubble, read in bulk from the instance buffer; at most max_multimesh_instances.
+func _multimesh_in_bubble(mm: MultiMesh, count: int, base: Transform3D, bubble: Vector4) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	var buf := RenderingServer.multimesh_get_buffer(mm.get_rid())
+	var stride := 12 + (4 if mm.use_colors else 0) + (4 if mm.use_custom_data else 0)
+	if buf.size() < count * stride:
+		return out
+	var pad := mm.mesh.get_aabb().size.length() * 0.5
+	var r := bubble.w + pad
+	# Bring the centre into the MultiMesh's space once instead of moving every instance.
+	var local_c := base.affine_inverse() * Vector3(bubble.x, bubble.y, bubble.z)
+	var scale_k := base.basis.get_scale()
+	var r_local := r / maxf(minf(scale_k.x, minf(scale_k.y, scale_k.z)), 1e-6)
+	var r2 := r_local * r_local
+	for i in count:
+		var o := i * stride
+		var dx := buf[o + 3] - local_c.x
+		var dy := buf[o + 7] - local_c.y
+		var dz := buf[o + 11] - local_c.z
+		if dx * dx + dy * dy + dz * dz <= r2:
+			out.append(i)
+			if out.size() >= max_multimesh_instances:
+				break
+	return out
+
+
+## Hybrid mode: Godot's depth, normal-roughness and motion buffers for `view`, or the
+## 1x1 stand-in for each one that isn't there (hybrid off, or not provided).
+func _hybrid_buffers(buffers: RenderSceneBuffersRD, view: int) -> Array[RID]:
+	var out: Array[RID] = [hybrid_dummy_tex, hybrid_dummy_tex, hybrid_dummy_tex]
+	if hybrid_mode or rt_radius > 0.0:
+		var depth := buffers.get_depth_layer(view)  # the bubble's raster fallback needs it too
+		if depth.is_valid():
+			out[0] = depth
+	if not hybrid_mode:
+		return out
+	if buffers.has_texture("forward_clustered", "normal_roughness"):
+		var nr := buffers.get_texture_slice("forward_clustered", "normal_roughness", view, 0, 1, 1)
+		if nr.is_valid():
+			out[1] = nr
+	var vel := buffers.get_velocity_layer(view)
+	if vel.is_valid():
+		out[2] = vel
+	return out
+
+
+func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Array[RID]) -> Dictionary:
 	var key := color_image.get_id()
 
 	if _view_states.size() > 8:
@@ -1987,7 +3136,9 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 		var gb_rid: RID = state.get("gbuffer_rid", RID())
 		var dt_rid: RID = state.get("denoise_temp_rid", RID())
 		var schema_ok: bool = (
-			int(state.get("gbuf_ver", 0)) == 2
+			int(state.get("gbuf_ver", 0)) == 4
+			and state.has("history_rid")
+			and state.has("scene_rid")
 			and state.has("accum_rid")
 			and state.has("gbuffer_rid")
 			and state.has("denoise_temp_rid")
@@ -2005,7 +3156,10 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 			state["accum_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
 			state["gbuffer_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
 			state["denoise_temp_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
-			state["gbuf_ver"] = 2
+			state["history_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
+			state["scene_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
+			state["filter_set"] = RID()
+			state["gbuf_ver"] = 4
 			state["set"] = RID()
 			state["denoise_set_0"] = RID()
 			state["denoise_set_1"] = RID()
@@ -2017,7 +3171,10 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 			"accum_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT),
 			"gbuffer_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
 			"denoise_temp_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
-			"gbuf_ver": 2,
+			"history_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT),
+			"scene_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
+			"filter_set": RID(),
+			"gbuf_ver": 4,
 			"set": RID(),
 			"denoise_set_0": RID(),
 			"denoise_set_1": RID(),
@@ -2030,6 +3187,12 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 		_view_states[key] = state
 
 	var set_rid: RID = state.get("set", RID())
+	if state.get("hybrid_rids", []) != hybrid_rids and set_rid.is_valid():
+		# Godot's buffers changed (hybrid toggled, resized): rebind them.
+		if rd.uniform_set_is_valid(set_rid):
+			rd.free_rid(set_rid)
+		set_rid = RID()
+	state["hybrid_rids"] = hybrid_rids
 	if not (set_rid.is_valid() and rd.uniform_set_is_valid(set_rid)):
 		var u_image := RDUniform.new()
 		u_image.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
@@ -2082,8 +3245,32 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 		u_gbuf.binding = 9
 		u_gbuf.add_id(state["gbuffer_rid"])
 
+		var hybrid_uniforms: Array[RDUniform] = []
+		for hi in 3:
+			var u := RDUniform.new()
+			u.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+			u.binding = 10 + hi
+			u.add_id(point_sampler)
+			u.add_id(hybrid_rids[hi])
+			hybrid_uniforms.append(u)
+
+		var u_grid := RDUniform.new()
+		u_grid.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+		u_grid.binding = 13
+		u_grid.add_id(light_grid_ssbo)
+
+		var u_hist := RDUniform.new()
+		u_hist.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		u_hist.binding = 14
+		u_hist.add_id(state["history_rid"])
+
+		var u_scene := RDUniform.new()
+		u_scene.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		u_scene.binding = 15
+		u_scene.add_id(state["scene_rid"])
+
 		state["set"] = rd.uniform_set_create(
-			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf],
+			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf, u_grid, u_hist, u_scene] + hybrid_uniforms,
 			shader,
 			0
 		)
