@@ -143,3 +143,7 @@ Hybrid shadows match Godot's own shadow maps to within 0.46/255 on average. With
 ## License
 
 Distributed under the MIT License. See `LICENSE` for more information.
+
+## Contributors
+
+https://github.com/prathamesh-chavan-22
